@@ -1,6 +1,8 @@
 import { defaultEuclidean, euclideanSourceStep, isEuclideanPulse, makeEuclideanCycle, retainEuclideanSourceSteps, updateEuclidean } from './euclidean'
 import type { EuclideanParams, SequenceMode } from './euclidean'
 import { DrumAudio } from './audio'
+import { beatClockForAudio, nextBarBeat } from './beatClock'
+import type { BeatClock } from './beatClock'
 import { bassParameters, breakBanks, breakParameters } from './arrangement'
 import { decodeBreak } from './instruments'
 import { makeBreakLine } from './bbgen'
@@ -15,6 +17,8 @@ export { createProject, describeTracks, kits, lengths, patternIds, trackVoices, 
 export { bassNotes, bassVoices, breakBanks, breakPhraseLengths, breakRhythms, maxBassSeed, maxBreakBytes, noteName, noteNames, scales } from './arrangement'
 export type { BassGenerator, BassId, BassParameterId, BassStep, BreakBank, BreakGenerator, BreakSample, BreakStep } from './arrangement'
 export type { DrumStep, DrumTiming, InstrumentId, KitId, Mix, ParameterId, PatternId, PatternLength, Project, Step, TrackConfig, TrackId, VoiceId, Pattern } from './project'
+
+export type { BeatClock, BeatClockAnchor } from './beatClock'
 
 type BassPreviewScope = Readonly<{ pattern: PatternId; voice: TrackId; rotation: number }>
 
@@ -35,6 +39,7 @@ type ScheduledStep = {
   time: number
   sequenceStep: number
   duration?: number
+  beat?: number
   boundary?: { pattern: PatternId; sequenceStep: number }
 }
 
@@ -54,6 +59,8 @@ export class DrumMachine {
   private timer?: ReturnType<typeof setInterval>
   private disposed = false
   private playRequest = 0
+  private beatClock?: BeatClock
+  private nextBeat: number | null = null
   private clockTempo: number
   private nextTime = 0
   private sequenceStep = 0
@@ -254,12 +261,24 @@ export class DrumMachine {
     if (this.snapshot.status !== 'playing') this.publish({ status: 'ready' })
   }
 
+  setBeatClock(clock?: BeatClock) {
+    if (this.beatClock === clock) return
+    if (clock && this.snapshot.status === 'playing') this.stop()
+    this.beatClock = clock
+    this.nextBeat = null
+    if (!clock && this.audio && this.snapshot.status === 'playing' && this.snapshot.step === null && !this.upcoming.length) {
+      this.clockTempo = this.project.tempo
+      this.nextTime = this.audio.context.currentTime + startDelay
+    }
+  }
+
   async play() {
     if (this.snapshot.status === 'playing') return
     const request = ++this.playRequest
     await this.prepare()
     if (request !== this.playRequest || this.disposed) return
     const { context } = this.audio!
+    this.nextBeat = null
     this.nextTime = context.currentTime + startDelay
     this.sequenceStep = 0
     this.scheduledPattern = this.project.selectedPattern
@@ -305,7 +324,26 @@ export class DrumMachine {
     this.publishPlayed(now)
     if (this.snapshot.status !== 'playing') return
 
-    if (this.clockTempo !== this.project.tempo) {
+    const anchor = this.beatClock?.read()
+    if (this.beatClock && !anchor) return
+    const timeline = anchor ? beatClockForAudio(audio.context, anchor) : undefined
+    if (timeline && anchor) {
+      const currentBeat = timeline.beatAtTime(now)
+      this.clockTempo = anchor.bpm
+      if (this.nextBeat === null || Math.abs(this.nextBeat - currentBeat) > 8) {
+        if (this.nextBeat !== null) {
+          audio.cancelSequence(now)
+          this.upcoming = []
+          this.pending = this.snapshot.queued
+          this.plannedSwitch = undefined
+          this.scheduledPattern = this.project.selectedPattern
+          this.sequenceStep = 0
+        }
+        this.nextBeat = nextBarBeat(timeline.beatAtTime(now + lookahead))
+      }
+      const lastTime = this.upcoming.at(-1)?.time ?? -Infinity
+      this.nextTime = Math.max(lastTime + 0.001, timeline.timeAtBeat(this.nextBeat))
+    } else if (this.clockTempo !== this.project.tempo) {
       const oldStepDuration = 15 / this.clockTempo
       this.clockTempo = this.project.tempo
       this.nextTime = Math.max(now + 0.005, this.nextTime - oldStepDuration + 15 / this.clockTempo)
@@ -331,9 +369,12 @@ export class DrumMachine {
           this.scheduleTrack(audio, this.project.tracks[index], track, step, pattern.length, time, duration, this.sequenceStep, this.scheduledPattern)
         }
       }
-      if (time >= now) this.upcoming.push({ pattern: this.scheduledPattern, step, time, boundary, duration, sequenceStep: this.sequenceStep })
+      if (time >= now) this.upcoming.push({ pattern: this.scheduledPattern, step, time, boundary, duration, beat: this.nextBeat ?? undefined, sequenceStep: this.sequenceStep })
       this.sequenceStep++
-      this.nextTime += duration
+      if (timeline && this.nextBeat !== null) {
+        this.nextBeat += 0.25
+        this.nextTime = Math.max(time + 0.001, timeline.timeAtBeat(this.nextBeat))
+      } else this.nextTime += duration
     }
     this.publishPlayed(now)
   }
@@ -411,10 +452,11 @@ export class DrumMachine {
       // Replace a bar start already in the lookahead buffer, up to the next render quantum.
       const index = this.upcoming.findIndex((step) => step.boundary && step.time > now + 0.006)
       if (index >= 0) {
-        const { time, boundary } = this.upcoming[index]
+        const { time, boundary, beat } = this.upcoming[index]
         this.audio.cancelSequence(time)
         this.upcoming.splice(index)
         this.nextTime = time
+        if (this.beatClock) this.nextBeat = beat ?? null
         this.scheduledPattern = boundary!.pattern
         this.sequenceStep = boundary!.sequenceStep
         this.plannedSwitch = undefined

@@ -1,9 +1,9 @@
 import {
-  ArrowLeft, ArrowRight, ArrowUpRight, AudioLines, Copy, Diamond, MousePointer2,
-  Download, FolderOpen, HardDrive, Headphones, Minus, Play, Plus, Square, Volume2, VolumeX,
+  ArrowLeft, ArrowUpRight, AudioLines, Copy, Diamond, MousePointer2,
+  Download, FolderOpen, Headphones, Minus, Play, Plus, SlidersHorizontal, Square, VolumeX, ZoomIn, ZoomOut,
 } from 'lucide-react'
 import { useEffect, useRef, useState, useSyncExternalStore } from 'react'
-import type { KeyboardEvent } from 'react'
+import type { CSSProperties, KeyboardEvent } from 'react'
 import { Link } from 'react-router'
 import { describeTracks, kits, lengths, makeEuclideanCycle, noteName, patternIds, trackVoices } from './engine'
 import { EuclideanTrackRow } from './EuclideanEditor'
@@ -12,27 +12,34 @@ import { resolveInspectorPage } from './inspector/pages'
 import type { InspectorPage } from './inspector/pages'
 import type { InstrumentId, KitId, Pattern, PatternId, PatternLength, TrackId } from './engine'
 import type { Session } from './session'
+import LinkPanel from './components/LinkPanel'
+import MasterVolume from './components/MasterVolume'
+import ProjectMore from './components/ProjectMore'
+import TrackSettingsDialog from './components/TrackSettingsDialog'
+import { readCompactWorkspace, subscribeCompactWorkspace } from './components/compactWorkspace'
+import { LinkConnection } from './link'
+import type { LinkStatus } from './link'
 
 const padIndices = Array.from({ length: 16 }, (_, index) => index)
 const formatStep = (step: number) => String(step + 1).padStart(2, '0')
 const errorText = (error: unknown) => error instanceof Error ? error.message : String(error)
 
-function Tempo({ tempo, onChange }: { tempo: number; onChange: (tempo: number) => void }) {
+function Tempo({ tempo, min, max, onChange }: { tempo: number; min: number; max: number; onChange: (tempo: number) => void }) {
   return (
     <div className="tempo">
-      <button className="button tempo-nudge" aria-label="减少 1 BPM" onClick={() => onChange(Math.max(40, tempo - 1))}><Minus aria-hidden="true" /></button>
+      <button className="button tempo-nudge" aria-label="减少 1 BPM" onClick={() => onChange(Math.max(min, tempo - 1))}><Minus aria-hidden="true" /></button>
       <label className="tempo-readout">
-        <input key={tempo} type="number" min="40" max="240" inputMode="numeric" aria-label="速度 BPM" defaultValue={tempo}
+        <input key={tempo} type="number" min={min} max={max} step="any" inputMode="numeric" aria-label="速度 BPM" defaultValue={tempo}
           onBlur={(event) => {
             const next = event.currentTarget.valueAsNumber
-            const value = Number.isFinite(next) ? Math.max(40, Math.min(240, next)) : tempo
+            const value = Number.isFinite(next) ? Math.max(min, Math.min(max, next)) : tempo
             event.currentTarget.value = String(value)
             if (value !== tempo) onChange(value)
           }}
           onKeyDown={(event) => { if (event.key === 'Enter') event.currentTarget.blur() }} />
         <span>BPM</span>
       </label>
-      <button className="button tempo-nudge" aria-label="增加 1 BPM" onClick={() => onChange(Math.min(240, tempo + 1))}><Plus aria-hidden="true" /></button>
+      <button className="button tempo-nudge" aria-label="增加 1 BPM" onClick={() => onChange(Math.min(max, tempo + 1))}><Plus aria-hidden="true" /></button>
     </div>
   )
 }
@@ -112,14 +119,21 @@ export default function App({ session, example = false }: { session: Session; ex
   const [cursor, setCursor] = useState<{ pattern: PatternId; voice: TrackId; step: number }>()
   const [accentMode, setAccentMode] = useState(false)
   const [selectionMode, setSelectionMode] = useState(false)
+  const compact = useSyncExternalStore(subscribeCompactWorkspace, readCompactWorkspace)
+  const [settingsOpen, setSettingsOpen] = useState(false)
+  const [gridEnlarged, setGridEnlarged] = useState(false)
   const [inspectorPage, setInspectorPage] = useState<InspectorPage>('arrangement')
   const [projectEpoch, setProjectEpoch] = useState(0)
   const [starting, setStarting] = useState(false)
+  const [linkState, setLinkState] = useState<LinkStatus>({ status: 'off' })
+  const link = useRef<LinkConnection>(null)
+  const linkConnected = linkState.status === 'connected'
   const [notice, setNotice] = useState('')
   const [copySource, setCopySource] = useState<PatternId>('A')
   const [copyTarget, setCopyTarget] = useState<PatternId>('B')
   const importRequest = useRef(0)
   const upload = useRef<HTMLInputElement>(null)
+  const grid = useRef<HTMLDivElement>(null)
   const trackDialog = useRef<HTMLDialogElement>(null)
   const copyDialog = useRef<HTMLDialogElement>(null)
 
@@ -130,6 +144,7 @@ export default function App({ session, example = false }: { session: Session; ex
   const offset = page * 16
   const playingStep = playback.pattern === editing ? playback.step : null
   const playing = playback.status === 'playing'
+  const awaitingLinkBeat = linkConnected && playing && playback.step === null
   const tracks = describeTracks(project.tracks)
   const selectedIndex = Math.max(0, project.tracks.findIndex(({ id }) => id === selectedId))
   const selectedVoice = tracks[selectedIndex]
@@ -143,6 +158,7 @@ export default function App({ session, example = false }: { session: Session; ex
     ? (selectedCycle[cursorStep] ? cursorStep : Math.max(0, selectedCycle.indexOf(true)))
     : (cursorStep >= offset && cursorStep < offset + 16 ? cursorStep : offset)
   const isDrum = config?.kind === 'drum'
+  const gridLength = Math.max(16, ...pattern.tracks.map((track) => track.mode === 'euclidean' ? track.euclidean?.steps ?? 0 : 0))
 
   function selectVoice(id: TrackId) {
     setVoice(id)
@@ -155,8 +171,31 @@ export default function App({ session, example = false }: { session: Session; ex
   const actionConfig = project.tracks[actionIndex]
   const chosenInstrument = trackVoices.find(({ id }) => id === instrument)!
 
+  function toggleLink() {
+    if (linkState.status === 'connected' || linkState.status === 'connecting') {
+      link.current?.disconnect()
+      return
+    }
+    let attached = false
+    const connection = new LinkConnection((state) => {
+      setLinkState(state)
+      if (state.status === 'connected' && !attached) {
+        attached = true
+        const resume = engine.getSnapshot().status === 'playing'
+        engine.setBeatClock(connection)
+        if (resume) void engine.play().catch((error: unknown) => setNotice(errorText(error)))
+      } else if (state.status !== 'connected') {
+        attached = false
+        engine.setBeatClock()
+      }
+    })
+    link.current = connection
+    connection.connect()
+  }
+
   useEffect(() => () => {
     importRequest.current++
+    link.current?.disconnect()
     engine.stop()
   }, [engine])
 
@@ -174,7 +213,7 @@ export default function App({ session, example = false }: { session: Session; ex
 
   useEffect(() => {
     const onKey = (event: globalThis.KeyboardEvent) => {
-      if (event.code !== 'Space' || event.repeat || event.ctrlKey || event.metaKey || event.altKey || (copyDialog.current?.open || trackDialog.current?.open)) return
+      if (event.code !== 'Space' || event.repeat || event.ctrlKey || event.metaKey || event.altKey || document.querySelector('dialog[open]')) return
       if (event.target instanceof Element && event.target.closest('input, button, select, textarea, a, [contenteditable]')) return
       event.preventDefault()
       void togglePlayback()
@@ -188,17 +227,18 @@ export default function App({ session, example = false }: { session: Session; ex
     void engine.triggerVoice(id).catch((error: unknown) => setNotice(errorText(error)))
   }
 
-  function selectStep(track: Pattern['tracks'][number], step: number) {
+  function selectStep(track: Pattern['tracks'][number], step: number, edit = false) {
     setVoice(track.id)
     setInspectorPage('arrangement')
     setCursor({ pattern: editing, voice: track.id, step })
+    if (compact && edit) setSettingsOpen(true)
     if (track.mode !== 'euclidean' && (step < offset || step >= offset + 16)) {
       setPages((old) => ({ ...old, [editing]: Math.floor(step / 16) }))
     }
   }
 
   function changeStep(track: Pattern['tracks'][number], step: number) {
-    selectStep(track, step)
+    selectStep(track, step, track.kind !== 'drum' || selectionMode)
     if (track.kind !== 'drum' || selectionMode) return
     const hit = track.steps[step]
     if (accentMode && isDrum && !isEuclidean) {
@@ -219,6 +259,7 @@ export default function App({ session, example = false }: { session: Session; ex
       setPages({})
       setCursor(undefined)
       setInspectorPage('arrangement')
+      setSettingsOpen(false)
       setProjectEpoch((epoch) => epoch + 1)
       setNotice('已导入工程')
     } catch (error) {
@@ -250,8 +291,14 @@ export default function App({ session, example = false }: { session: Session; ex
     trackDialog.current?.showModal()
   }
 
+  const inspector = config && <TrackInspector key={`${projectEpoch}-${config.id}-${config.instrument}`} engine={engine} track={config}
+    sequence={selectedTrack} name={selectedVoice.name} label={selectedVoice.label} pattern={editing} index={selectedStep} length={pattern.length}
+    selectionMode={selectionMode} onSelectStep={(step) => selectStep(selectedTrack, step)} page={inspectorPage}
+    visible={!compact || settingsOpen} onDismiss={compact ? () => setSettingsOpen(false) : undefined}
+    onAudition={() => audition(config.id)} onPageChange={setInspectorPage} onManage={manageTrack} />
+
   return (
-    <div className="shell mx-auto">
+    <div className="shell">
       <header className="masthead">
         <div className="brand">
           <AudioLines size={22} aria-hidden="true" />
@@ -267,6 +314,7 @@ export default function App({ session, example = false }: { session: Session; ex
           </button>
           <input ref={upload} type="file" accept=".json,application/json" hidden
             onChange={(event) => { const file = event.currentTarget.files?.[0]; event.currentTarget.value = ''; void importProject(file) }} />
+          <ProjectMore example={example} saveWarning={saveWarning} />
         </div>
       </header>
 
@@ -277,11 +325,16 @@ export default function App({ session, example = false }: { session: Session; ex
         </div>}
         <section className="transport" aria-label="播放控制">
           <div className="play-group">
-            <button className="button play-button" data-playing={playing} onClick={() => void togglePlayback()} disabled={starting}>
+            <button className="button play-button" data-playing={playing} onClick={() => void togglePlayback()} disabled={starting}
+              title={awaitingLinkBeat ? '等待 Link 小节入拍，点击取消播放' : undefined}>
               {playing ? <Square fill="currentColor" aria-hidden="true" /> : <Play fill="currentColor" aria-hidden="true" />}
-              {starting ? '启动中' : playing ? '停止' : playback.status === 'interrupted' ? '重新播放' : '播放'}
+              {starting ? '启动中' : playing
+                ? (awaitingLinkBeat ? '等待入拍' : '停止')
+                : playback.status === 'interrupted' ? '重新播放' : '播放'}
             </button>
-            <Tempo tempo={project.tempo} onChange={(tempo) => engine.setTempo(tempo)} />
+            <Tempo tempo={linkConnected ? Math.round(linkState.bpm * 100) / 100 : project.tempo} min={linkConnected ? 20 : 40} max={linkConnected ? 999 : 240}
+              onChange={(tempo) => linkConnected ? link.current?.setTempo(tempo) : engine.setTempo(tempo)} />
+            <LinkPanel state={linkState} awaitingBeat={awaitingLinkBeat} onToggle={toggleLink} />
           </div>
           <div className="position" aria-label="播放位置">
             <div className="beat-lights" aria-hidden="true">
@@ -289,11 +342,7 @@ export default function App({ session, example = false }: { session: Session; ex
             </div>
             <span>{playback.pattern} / {playback.step === null ? '—' : formatStep(playback.step)}</span>
           </div>
-          <label className="master">
-            <Volume2 size={15} aria-hidden="true" /><span>主音量</span>
-            <input type="range" aria-label="主音量" min="0" max="100" value={project.master} onChange={(event) => engine.setMaster(event.currentTarget.valueAsNumber)} />
-            <span className="master-value">{project.master}%</span>
-          </label>
+          <MasterVolume value={project.master} onChange={(value) => engine.setMaster(value)} />
         </section>
 
         {(saveWarning || notice || warning || playback.breakError || playback.status === 'interrupted') && (
@@ -329,7 +378,7 @@ export default function App({ session, example = false }: { session: Session; ex
                 ))}
                 <span className="page-caption">小节 · {formatStep(offset)}–{formatStep(offset + 15)}</span>
               </div>
-              <div className="flex items-center gap-2.5">
+              <div className="grid-controls flex items-center gap-2.5">
                 {playback.queued && <span className="queue-label" role="status">待切换 {playback.queued}</span>}
                 {isDrum && <button className="button mode" aria-pressed={selectionMode}
                   onClick={() => { setSelectionMode(!selectionMode); setAccentMode(false); setInspectorPage('arrangement') }}>
@@ -338,14 +387,18 @@ export default function App({ session, example = false }: { session: Session; ex
                 {isDrum && !isEuclidean && <button className="button mode" aria-pressed={accentMode} onClick={() => { setAccentMode(!accentMode); setSelectionMode(false) }}>
                   <Diamond size={12} aria-hidden="true" /> 重音
                 </button>}
+                {compact && <button className="button mode grid-zoom" type="button" aria-label="放大网格" aria-pressed={gridEnlarged}
+                  title={gridEnlarged ? '缩回完整 16 步' : '放大网格'} onClick={() => {
+                    if (gridEnlarged && grid.current) grid.current.scrollLeft = 0
+                    setGridEnlarged(!gridEnlarged)
+                  }}>
+                  {gridEnlarged ? <ZoomOut aria-hidden="true" /> : <ZoomIn aria-hidden="true" />}
+                </button>}
               </div>
             </div>
-            <div className="mobile-picker">
-              <div className="voice-tabs" role="group" aria-label="选择声部">
-                {tracks.map((item) => <button className="button" key={item.id} data-kind={item.kind} aria-label={item.name} aria-pressed={voice === item.id} onClick={() => selectVoice(item.id)}>{item.kind === 'drum' ? item.short : item.label}</button>)}
-              </div>
-            </div>
-            <div className="sequence-table">
+            {compact && (gridLength > 16 || gridEnlarged) && <p className="grid-hint">横滑查看后续步进</p>}
+            <div className="sequence-table" ref={grid} role="region" aria-label="全声部网格" tabIndex={compact ? 0 : undefined} data-enlarged={gridEnlarged}
+              style={{ '--table-steps': gridLength } as CSSProperties}>
               <div className="sequence-row columns" aria-hidden="true">
                 <span>声部</span>
                 <div className="step-grid">
@@ -362,8 +415,19 @@ export default function App({ session, example = false }: { session: Session; ex
                       <button className="button preview" aria-label={`试听${item.name}`} title={`试听${item.name}`} onClick={() => audition(item.id)}>
                         <Play size={12} aria-hidden="true" />
                       </button>
-                      <button className="track-name" aria-pressed={voice === item.id} onClick={() => selectVoice(item.id)}>
-                        <span>{item.label}</span>{item.kit && <small className="track-kit">{item.kit}</small>}
+                      <button className="track-name" aria-pressed={compact ? undefined : voice === item.id}
+                        aria-haspopup={compact ? 'dialog' : undefined} aria-label={compact ? `${item.label} 声部设置` : undefined} onClick={(event) => {
+                          selectVoice(item.id)
+                          if (compact) {
+                            event.currentTarget.focus({ preventScroll: true })
+                            setSettingsOpen(true)
+                          }
+                        }}>
+                        <span>{item.label}</span>
+                        {compact ? <>
+                          {euclidean && <small className="compact-cycle">E {euclidean.pulses}/{euclidean.steps}</small>}
+                          <SlidersHorizontal className="track-open-icon" aria-hidden="true" />
+                        </> : item.kit && <small className="track-kit">{item.kit}</small>}
                       </button>
                       <button className="button mix" aria-label={`${item.name}静音`} title="静音" aria-pressed={mix.mute}
                         onClick={() => engine.setMix(item.id, { mute: !mix.mute })}><VolumeX size={13} aria-hidden="true" /></button>
@@ -374,7 +438,7 @@ export default function App({ session, example = false }: { session: Session; ex
                       <EuclideanTrackRow cycle={track.id === voice ? selectedCycle : makeEuclideanCycle(euclidean)} name={item.name} params={euclidean}
                         playhead={engine.getTrackPlayhead(editing, track.id)} accents={engine.getEuclideanAccents(editing, track.id)}
                         selected={voice === track.id ? selectedStep : undefined} selectionMode={selectionMode}
-                        onSelect={(step) => selectStep(track, step)}
+                        onSelect={(step) => selectStep(track, step, selectionMode)}
                         onAccent={(step, accented) => engine.setEuclideanAccent(editing, track.id, step, accented)} />
                     ) : <StepRow track={track} name={item.name} offset={offset} playingStep={playingStep}
                       cursor={track.id === voice ? selectedStep : null} selectionMode={selectionMode} accentMode={accentMode && !isEuclidean} onChange={(step) => changeStep(track, step)} />}
@@ -391,17 +455,11 @@ export default function App({ session, example = false }: { session: Session; ex
             </div>
           </section>
 
-          {config && <TrackInspector key={`${projectEpoch}-${config.id}-${config.instrument}`} engine={engine} track={config}
-            sequence={selectedTrack} name={selectedVoice.name} label={selectedVoice.label} pattern={editing} index={selectedStep} length={pattern.length}
-            selectionMode={selectionMode} onSelectStep={(step) => selectStep(selectedTrack, step)} page={inspectorPage} onPageChange={setInspectorPage} onManage={manageTrack} />}
+          {compact && config && <TrackSettingsDialog open={settingsOpen} label={`${selectedVoice.label} 声部配置`} onClose={() => setSettingsOpen(false)}>
+            {inspector}
+          </TrackSettingsDialog>}
+          {!compact && inspector}
         </div>
-        <footer className="footer">
-          <p><HardDrive size={13} aria-hidden="true" />{saveWarning ? '请导出工程备份' : example ? '示例单独保存在此浏览器' : '工程保存在此浏览器'}</p>
-          <div className="footer-links">
-            {!example && <Link to="/euclidean-demo">欧几里得示例 <ArrowRight size={13} aria-hidden="true" /></Link>}
-            <Link to="/engine">引擎示例 <ArrowRight size={13} aria-hidden="true" /></Link>
-          </div>
-        </footer>
       </main>
 
       <dialog ref={trackDialog} className="copy-dialog track-dialog" aria-labelledby="track-dialog-title">
@@ -416,6 +474,7 @@ export default function App({ session, example = false }: { session: Session; ex
               setInspectorPage((page) => resolveInspectorPage(chosenInstrument.kind, page))
             } else {
               engine.removeTrack(actionTrack.id)
+              setSettingsOpen(false)
               selectVoice(tracks[actionIndex + 1]?.id ?? tracks[actionIndex - 1]?.id ?? '')
             }
           }

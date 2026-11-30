@@ -1,4 +1,4 @@
-import { ArrowRightLeft, Drum, Ellipsis, Eraser, Scissors, Trash2, Waves } from 'lucide-react'
+import { ArrowRightLeft, Drum, Ellipsis, Eraser, Headphones, Play, Scissors, Trash2, VolumeX, Waves, X } from 'lucide-react'
 import { useId, useRef, useState } from 'react'
 import type { KeyboardEvent } from 'react'
 import { defaultEuclidean, kits, makeEuclideanCycle } from '../engine'
@@ -15,11 +15,12 @@ import type { InspectorPage } from './pages'
 
 const trackIcons = { drum: Drum, bass: Waves, break: Scissors }
 
-function TrackHeader({ track, label, titleId, onManage }: {
+function TrackHeader({ track, label, titleId, onManage, onDismiss }: {
   track: TrackConfig
   label: string
   titleId: string
   onManage: (action: 'change' | 'remove') => void
+  onDismiss?: () => void
 }) {
   const [managing, setManaging] = useState(false)
   const toggle = useRef<HTMLButtonElement>(null)
@@ -37,6 +38,9 @@ function TrackHeader({ track, label, titleId, onManage }: {
       {track.kind === 'drum' && <span className="track-kit">{track.kit}</span>}
       <button ref={toggle} className="button inspector-manage" aria-expanded={managing} aria-controls={id}
         onClick={() => setManaging(!managing)}><Ellipsis aria-hidden="true" />管理</button>
+      {onDismiss && <button className="button inspector-dismiss" aria-label="关闭声部配置" type="button" onClick={onDismiss}>
+        <X aria-hidden="true" />
+      </button>}
     </div>
     <div id={id} className="inspector-management inspector-actions" hidden={!managing}>
       <button className="button" onClick={() => { toggle.current?.focus(); setManaging(false); onManage('change') }}>
@@ -79,11 +83,16 @@ type TrackInspectorProps = {
   selectionMode: boolean
   onSelectStep: (step: number) => void
   page: InspectorPage
+  visible: boolean
+  onDismiss?: () => void
+  onAudition: () => void
   onPageChange: (page: InspectorPage) => void
   onManage: (action: 'change' | 'remove') => void
 }
 
-function ArrangementPanel({ engine, track, sequence, pattern, index, length, selectionMode, onSelectStep }: Pick<TrackInspectorProps, 'engine' | 'track' | 'sequence' | 'pattern' | 'index' | 'length' | 'selectionMode' | 'onSelectStep'>) {
+function ArrangementPanel({ engine, track, sequence, name, pattern, index, length, selectionMode, onSelectStep }: Pick<TrackInspectorProps, 'engine' | 'track' | 'sequence' | 'name' | 'pattern' | 'index' | 'length' | 'selectionMode' | 'onSelectStep'>) {
+  const clearDialog = useRef<HTMLDialogElement>(null)
+  const clearId = useId()
   const [clearedMode, setClearedMode] = useState<SequenceMode>()
   const mode = sequence.mode ?? 'step'
   const isEuclidean = mode === 'euclidean'
@@ -110,9 +119,9 @@ function ArrangementPanel({ engine, track, sequence, pattern, index, length, sel
       kind={track.kind} step={sequence.steps[index]} />}
     <div className="inspector-clear">
       <div className="inspector-actions">
-        <button className="button" disabled={!hasSteps} title={`${action} · Pattern ${pattern}`} onClick={() => {
-          engine.clearTrackSteps(pattern, track.id)
-          setClearedMode(mode)
+        <button className="button" disabled={!hasSteps} aria-haspopup="dialog" title={`${action} · Pattern ${pattern}`} onClick={(event) => {
+          event.currentTarget.focus({ preventScroll: true })
+          clearDialog.current?.showModal()
         }}><Eraser aria-hidden="true" />{action}</button>
         {cleared && track.kind === 'bass' && engine.canUndoBass(pattern, track.id) &&
           <button className="button" onClick={() => {
@@ -121,19 +130,36 @@ function ArrangementPanel({ engine, track, sequence, pattern, index, length, sel
           }}>撤销清空</button>}
       </div>
       <InspectorFeedback message={cleared ? `已${action} · Pattern ${pattern}` : ''} />
+      <dialog key={mode} ref={clearDialog} className="copy-dialog" aria-labelledby={`${clearId}-title`} aria-describedby={`${clearId}-description`}>
+        <form onSubmit={(event) => {
+          event.preventDefault()
+          clearDialog.current?.close()
+          if (!hasSteps) return
+          engine.clearTrackSteps(pattern, track.id)
+          setClearedMode(mode)
+        }}>
+          <h2 id={`${clearId}-title`}>{action}？</h2>
+          <p id={`${clearId}-description`}>将清空 Pattern {pattern} 中「{name}」的
+            {isEuclidean ? '全部欧几里得触发及其重音和单步设置。' : '全部步进。'}</p>
+          <div className="flex justify-end gap-2">
+            <button type="button" className="button" onClick={() => clearDialog.current?.close()}>取消</button>
+            <button type="submit" className="button confirm-clear" disabled={!hasSteps}>确认清空</button>
+          </div>
+        </form>
+      </dialog>
     </div>
   </>
 }
 
-export default function TrackInspector({ engine, track, sequence, label, name, pattern, index, length, selectionMode, onSelectStep, page, onPageChange, onManage }: TrackInspectorProps) {
+export default function TrackInspector({ engine, track, sequence, label, name, pattern, index, length, selectionMode, onSelectStep, page, visible, onDismiss, onAudition, onPageChange, onManage }: TrackInspectorProps) {
   const id = useId()
   const tabs = availablePages(track.kind)
   const active = resolveInspectorPage(track.kind, page)
   const tabButtons = useRef<Partial<Record<InspectorPage, HTMLButtonElement | null>>>({})
   const contents = {
-    arrangement: <ArrangementPanel key={pattern} engine={engine} track={track} sequence={sequence} pattern={pattern} index={index}
+    arrangement: <ArrangementPanel key={pattern} engine={engine} track={track} sequence={sequence} name={name} pattern={pattern} index={index}
       length={length} selectionMode={selectionMode} onSelectStep={onSelectStep} />,
-    generator: track.kind === 'bass' ? <BassGenerator key={pattern} active={active === 'generator'} engine={engine} track={track} pattern={pattern} sequence={sequence} />
+    generator: track.kind === 'bass' ? <BassGenerator key={pattern} active={visible && active === 'generator'} engine={engine} track={track} pattern={pattern} sequence={sequence} />
       : track.kind === 'break' ? <BreakGenerator key={pattern} engine={engine} track={track} pattern={pattern} /> : null,
     sound: <SoundPanel engine={engine} track={track} name={name} />,
     sample: track.kind === 'break' ? <BreakSamplePanel engine={engine} track={track} /> : null,
@@ -153,7 +179,14 @@ export default function TrackInspector({ engine, track, sequence, label, name, p
   }
 
   return <aside className="inspector" aria-labelledby={`${id}-title`} data-kind={track.kind}>
-    <TrackHeader track={track} label={label} titleId={`${id}-title`} onManage={onManage} />
+    <TrackHeader track={track} label={label} titleId={`${id}-title`} onManage={onManage} onDismiss={onDismiss} />
+    {onDismiss && <div className="inspector-mobile-mix inspector-actions" role="group" aria-label="声部混音">
+      <button className="button" type="button" onClick={onAudition}><Play aria-hidden="true" />试听</button>
+      <button className="button mix" type="button" aria-pressed={track.mix.mute}
+        onClick={() => engine.setMix(track.id, { mute: !track.mix.mute })}><VolumeX aria-hidden="true" />静音</button>
+      <button className="button mix" type="button" aria-pressed={track.mix.solo}
+        onClick={() => engine.setMix(track.id, { solo: !track.mix.solo })}><Headphones aria-hidden="true" />独奏</button>
+    </div>}
     <div role="tablist" aria-label="声部配置" className="inspector-tabs">
       {tabs.map(({ id: page, label, Icon }, index) =>
         <button key={page} ref={(element) => { tabButtons.current[page] = element }} type="button" role="tab"

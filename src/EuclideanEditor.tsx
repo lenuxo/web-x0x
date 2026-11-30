@@ -63,7 +63,7 @@ export function EuclideanTrackRow({ cycle, params, name, ...stepProps }: Preview
 }
 
 function LinearCycle({ cycle, name, ...stepProps }: StepProps & { cycle: boolean[]; name?: string }) {
-  return <div className="euclidean-linear">
+  return <div className="euclidean-linear" style={{ '--euclidean-steps': cycle.length } as CSSProperties}>
     {cycle.map((pulse, step) => <EuclideanStep key={step} pulse={pulse} step={step} name={name} numbered {...stepProps} />)}
   </div>
 }

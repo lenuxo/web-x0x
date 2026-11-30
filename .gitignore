@@ -39,3 +39,6 @@ test-results/
 # Project export contains the user's sequences and may embed samples
 /web-x0x.json
 /web-x0x (*).json
+
+# Local Ableton Link bridge build
+/link-bridge/build/
