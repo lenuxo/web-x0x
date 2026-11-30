@@ -82,7 +82,6 @@ function StepRow({ track, name, offset, playingStep, cursor, selectionMode, acce
         const isDrum = track.kind === 'drum'
         return (
           <button key={index} type="button" className="pad" data-pad={index}
-            data-beat={Math.floor(index / 4) % 2 === 0 ? 'strong' : 'weak'}
             data-hit={accented ? 'accent' : hit ? 'on' : 'off'}
             data-playing={playingStep === step ? 'true' : undefined}
             data-kind={track.kind} data-timing={hit?.kind === 'drum' && Boolean(hit.timing) || undefined} data-cursor={cursor === step || undefined}
@@ -402,7 +401,9 @@ export default function App({ session, example = false }: { session: Session; ex
               <div className="sequence-row columns" aria-hidden="true">
                 <span>声部</span>
                 <div className="step-grid">
-                  {padIndices.map((index) => <span key={index} data-beat-start={index % 4 === 0}>{formatStep(offset + index)}</span>)}
+                  {padIndices.map((index) => (
+                    <span key={index} className="step-heading"><span data-beat-start={index % 4 === 0}>{formatStep(offset + index)}</span></span>
+                  ))}
                 </div>
               </div>
               {pattern.tracks.map((track, index) => {

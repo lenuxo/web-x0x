@@ -52,7 +52,8 @@ function EuclideanStep({ step, pulse, playhead, accents, onAccent, selected, sel
 
 export function EuclideanTrackRow({ cycle, params, name, ...stepProps }: Preview & { name: string }) {
   return (
-    <div className="euclidean-track-row" role="group" aria-label={`${name}欧几里得循环`}>
+    <div className="euclidean-track-row" role="group" aria-label={`${name}欧几里得循环`}
+      style={{ '--euclidean-steps': cycle.length } as CSSProperties}>
       <div className="euclidean-strip">
         {cycle.map((pulse, step) => <EuclideanStep key={step} pulse={pulse} step={step} name={name} {...stepProps} />)}
       </div>
@@ -63,7 +64,7 @@ export function EuclideanTrackRow({ cycle, params, name, ...stepProps }: Preview
 }
 
 function LinearCycle({ cycle, name, ...stepProps }: StepProps & { cycle: boolean[]; name?: string }) {
-  return <div className="euclidean-linear" style={{ '--euclidean-steps': cycle.length } as CSSProperties}>
+  return <div className="euclidean-linear">
     {cycle.map((pulse, step) => <EuclideanStep key={step} pulse={pulse} step={step} name={name} numbered {...stepProps} />)}
   </div>
 }
