@@ -27,8 +27,14 @@ function NotFound() {
 export default function AppRoutes({ session, demo }: { session: Session; demo: Session }) {
   return (
     <Routes>
-      <Route path="/" element={<Page title="步进鼓机"><App key="project" session={session} /></Page>} />
-      <Route path="/euclidean-demo" element={<Page title="欧几里得示例"><App key="euclidean-demo" session={demo} example /></Page>} />
+      <Route path="/" element={<Page title="步进鼓机"><App key="project" session={session} /></Page>}>
+        <Route index element={<></>} />
+        <Route path="track/:trackId" element={<></>} />
+      </Route>
+      <Route path="/euclidean-demo" element={<Page title="欧几里得示例"><App key="euclidean-demo" session={demo} example /></Page>}>
+        <Route index element={<></>} />
+        <Route path="track/:trackId" element={<></>} />
+      </Route>
       <Route path="/engine" element={<Page title="引擎示例"><EnginePage /></Page>} />
       <Route path="*" element={<Page title="页面未找到"><NotFound /></Page>} />
     </Routes>

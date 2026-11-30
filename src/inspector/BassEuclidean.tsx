@@ -2,7 +2,9 @@ import { ArrowUpRight, Diamond, Play, Shuffle, Square } from 'lucide-react'
 import { useEffect, useState } from 'react'
 import { noteName } from '../engine'
 import type { DrumMachine, Pattern, PatternId, TrackId } from '../engine'
-import { InspectorDisclosure, InspectorFeedback, InspectorRange } from './controls'
+import { InspectorFeedback, InspectorRange } from './controls'
+import { useToolNumber } from './toolDraft'
+import EditorCard from './EditorCard'
 
 export default function BassEuclidean({ active, engine, pattern, voice, sequence }: {
   active: boolean
@@ -11,7 +13,7 @@ export default function BassEuclidean({ active, engine, pattern, voice, sequence
   voice: TrackId
   sequence: Pattern['tracks'][number]
 }) {
-  const [rotation, setRotation] = useState(0)
+  const [rotation, setRotation] = useToolNumber('rotation', 0)
   const [feedback, setFeedback] = useState({ message: '', error: false })
   const unrotated = engine.getEuclideanBassLine(pattern, voice)
   const length = unrotated.length
@@ -44,29 +46,21 @@ export default function BassEuclidean({ active, engine, pattern, voice, sequence
     }
   }
 
-  return <InspectorDisclosure title="欧几里得重排" onOpenChange={(open) => {
-    if (!open) engine.clearBassEuclideanPreview(pattern, voice)
-  }}>
-    {notes.length ? <>
-      <div className="bass-euclidean-summary">
-        <span className="inspector-scope">Pattern {pattern}</span>
-        <strong>E({notes.length}, {length})</strong>
-      </div>
-      <InspectorRange label="旋转" min={0} max={length - 1} value={offset} display={`+${offset}`}
-        onChange={(value) => {
-          setRotation(value)
-          setFeedback({ message: '', error: false })
-          if (previewing) engine.setBassEuclideanPreview(pattern, voice, value)
-        }} />
-      <ul className="bass-euclidean-notes" aria-label="重排后的音符和步号" tabIndex={notes.length > 16 ? 0 : undefined}>
-        {notes.map(({ step, index }) => <li key={index} data-current={heard === index}>
-          <span className="bass-euclidean-step">{String(index + 1).padStart(2, '0')}</span>
-          <strong>{noteName(step.note)}</strong>
-          {step.accent && <Diamond size={9} aria-label="重音" />}
-          {step.slide && <ArrowUpRight size={10} aria-label="滑音" />}
-        </li>)}
-      </ul>
-      {dropped > 0 && <p className="inspector-note">{dropped} 个滑音在重排后缺少相邻音，写入时会取消。</p>}
+  return <div className="editor-cards">
+    <EditorCard title="重排预览" size="wide" detail={notes.length ? `E(${notes.length}, ${length})` : undefined}>
+      {notes.length ? <>
+        <ul className="bass-euclidean-notes" aria-label="重排后的音符和步号" tabIndex={notes.length > 16 ? 0 : undefined}>
+          {notes.map(({ step, index }) => <li key={index} data-current={heard === index}>
+            <span className="bass-euclidean-step">{String(index + 1).padStart(2, '0')}</span>
+            <strong>{noteName(step.note)}</strong>
+            {step.accent && <Diamond size={9} aria-label="重音" />}
+            {step.slide && <ArrowUpRight size={10} aria-label="滑音" />}
+          </li>)}
+        </ul>
+        {dropped > 0 && <p className="inspector-note">{dropped} 个滑音在重排后缺少相邻音，写入时会取消。</p>}
+      </> : <p className="inspector-note">当前 Pattern 还没有贝斯音符。先在「编排」写入音符，或用 TB-3PO 生成一条贝斯线。</p>}
+    </EditorCard>
+    {notes.length > 0 && <EditorCard title="旋转与应用" actions={<>
       <div className="inspector-actions">
         <button className="button" type="button" onClick={() => void togglePreview()}>
           {previewing ? <Square aria-hidden="true" /> : <Play aria-hidden="true" />}
@@ -78,6 +72,14 @@ export default function BassEuclidean({ active, engine, pattern, voice, sequence
         }}><Shuffle aria-hidden="true" />写入重排</button>
       </div>
       <InspectorFeedback {...feedback} />
-    </> : <p className="inspector-note">当前 Pattern 还没有贝斯音符。先在「编排」写入音符，或用 TB-3PO 生成一条贝斯线。</p>}
-  </InspectorDisclosure>
+    </>}>
+      <InspectorRange label="旋转" min={0} max={length - 1} value={offset} display={`+${offset}`}
+        onChange={(value) => {
+          setRotation(value)
+          setFeedback({ message: '', error: false })
+          if (previewing) engine.setBassEuclideanPreview(pattern, voice, value)
+        }} />
+      {previewing && playingPattern !== pattern && <p className="inspector-note">随 Pattern {pattern} 播放时试听。</p>}
+    </EditorCard>}
+  </div>
 }

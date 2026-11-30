@@ -2,7 +2,7 @@ import { ArrowUpRight, CircleMinus, Diamond, Play, Plus } from 'lucide-react'
 import { useState } from 'react'
 import { bassNotes, breakBanks, noteName } from '../engine'
 import type { BassStep, BreakBank, BreakStep, DrumMachine, PatternId, Step, TrackId } from '../engine'
-import { InspectorFeedback, InspectorHeading } from './controls'
+import { InspectorFeedback } from './controls'
 
 const repeats = [1, 2, 3, 4, 8, 16, 32]
 const range = (length: number) => Array.from({ length }, (_, index) => index)
@@ -119,11 +119,10 @@ export default function StepEditor({ engine, pattern, voice, kind, index, step }
     }
   }
 
-  return <section className="step-editor">
-    <InspectorHeading scope={`Pattern ${pattern} · 第 ${index + 1} 步`}>步进编辑</InspectorHeading>
+  return <>
     {kind === 'break'
       ? <BreakFields chop={chop} active={step !== null} set={set} preview={() => void preview(() => engine.previewBreak(chop, voice))} />
       : <BassFields bass={bass} active={step !== null} set={set} preview={() => void preview(() => engine.previewBass(voice, bass))} />}
     <InspectorFeedback message={error} error />
-  </section>
+  </>
 }

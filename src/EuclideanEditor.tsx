@@ -1,8 +1,9 @@
 import { Diamond } from 'lucide-react'
-import type { CSSProperties, ReactNode } from 'react'
+import type { CSSProperties } from 'react'
 import { maxEuclideanSteps } from './engine'
-import type { EuclideanParams, SequenceMode } from './engine'
+import type { EuclideanParams } from './engine'
 import { InspectorRange } from './inspector/controls'
+import EditorCard from './inspector/EditorCard'
 
 const presets = [
   { label: '四拍底鼓', steps: 16, pulses: 4 },
@@ -17,7 +18,7 @@ type Preview = {
   accents: number[]
   selected?: number
   selectionMode: boolean
-  onSelect: (step: number) => void
+  onSelect: (step: number, trigger: HTMLButtonElement) => void
   onAccent: (step: number, accented: boolean) => void
 }
 type StepProps = Pick<Preview, 'playhead' | 'accents' | 'onAccent' | 'selected' | 'selectionMode' | 'onSelect'>
@@ -41,8 +42,8 @@ function EuclideanStep({ step, pulse, playhead, accents, onAccent, selected, sel
   return <button className="euclidean-step" type="button" data-pulse="true" data-accent={accented} data-current={current}
     aria-label={label} aria-pressed={selectionMode ? selected === step : accented} data-cursor={selected === step || undefined}
     title={`第 ${step + 1} 步 · ${selectionMode ? '选步' : accented ? '取消重音' : '设置重音'}`}
-    style={style} onClick={() => {
-      onSelect(step)
+    style={style} onClick={(event) => {
+      onSelect(step, event.currentTarget)
       if (!selectionMode) onAccent(step, !accented)
     }}>
     {numbered && number}
@@ -85,10 +86,7 @@ function CyclePreview({ cycle, params, ...stepProps }: Preview) {
   )
 }
 
-export default function EuclideanEditor({ mode, params, cycle, playhead, accents, onAccent, selected, selectionMode, onSelect, stepEditor, onMode, onChange }: Preview & {
-  mode: SequenceMode
-  stepEditor: ReactNode
-  onMode: (mode: SequenceMode) => void
+export default function EuclideanEditor({ params, cycle, playhead, accents, onAccent, selected, selectionMode, onSelect, onChange }: Preview & {
   onChange: (params: Partial<EuclideanParams>) => void
 }) {
   const fields = [
@@ -97,32 +95,22 @@ export default function EuclideanEditor({ mode, params, cycle, playhead, accents
     { key: 'rotation', label: '旋转', min: 0, max: params.steps - 1 },
   ] as const
 
-  return (
-    <div className="euclidean-editor">
-      <div className="euclidean-modes" role="group" aria-label="编排模式">
-        <button className="button" aria-pressed={mode === 'step'} onClick={() => onMode('step')}>手写</button>
-        <button className="button" aria-pressed={mode === 'euclidean'} onClick={() => onMode('euclidean')}>欧几里得</button>
-      </div>
-      {stepEditor}
-      {mode === 'euclidean' && (
-        <>
-          <CyclePreview cycle={cycle} playhead={playhead} params={params} accents={accents} onAccent={onAccent}
-            selected={selected} selectionMode={selectionMode} onSelect={onSelect} />
-          <p className="inspector-note">{selectionMode ? '点按触发步进行单步编辑。' : '点按触发步切换重音。'}</p>
-          <div className="euclidean-parameters">
-            {fields.map(({ key, label, min, max }) => (
-              <InspectorRange key={key} label={label} min={min} max={max} value={params[key]}
-                display={`${key === 'rotation' ? '+' : ''}${params[key]}`} onChange={(value) => onChange({ [key]: value })} />
-            ))}
-          </div>
-          <div className="euclidean-presets" role="group" aria-label="欧几里得预设">
-            {presets.map(({ label, steps, pulses }) => (
-              <button className="button" key={label} aria-label={`${label} ${pulses}/${steps}`}
-                onClick={() => onChange({ steps, pulses, rotation: 0 })}>{label}</button>
-            ))}
-          </div>
-        </>
-      )}
-    </div>
-  )
+  return <>
+    <EditorCard title="循环预览" detail={`E(${params.pulses}, ${params.steps})`}>
+      <CyclePreview cycle={cycle} playhead={playhead} params={params} accents={accents} onAccent={onAccent}
+        selected={selected} selectionMode={selectionMode} onSelect={onSelect} />
+      <p className="inspector-note">{selectionMode ? '点按触发步进行单步编辑。' : '点按触发步切换重音。'}</p>
+    </EditorCard>
+    <EditorCard title="欧几里得参数" actions={<div className="inspector-actions" role="group" aria-label="欧几里得预设">
+      {presets.map(({ label, steps, pulses }) => (
+        <button className="button mode" key={label} aria-label={`${label} ${pulses}/${steps}`}
+          onClick={() => onChange({ steps, pulses, rotation: 0 })}>{label}</button>
+      ))}
+    </div>}>
+      {fields.map(({ key, label, min, max }) => (
+        <InspectorRange key={key} label={label} min={min} max={max} value={params[key]}
+          display={`${key === 'rotation' ? '+' : ''}${params[key]}`} onChange={(value) => onChange({ [key]: value })} />
+      ))}
+    </EditorCard>
+  </>
 }

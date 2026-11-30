@@ -1,7 +1,7 @@
 import { Diamond, Play, Plus, X } from 'lucide-react'
 import { useState } from 'react'
 import type { DrumMachine, PatternId, TrackId } from '../engine'
-import { InspectorFeedback, InspectorHeading } from './controls'
+import { InspectorFeedback } from './controls'
 
 const offsets = ['格首', '延后 ¼ 格', '延后 ½ 格', '延后 ¾ 格']
 
@@ -9,24 +9,24 @@ export default function DrumStepEditor({ engine, pattern, voice, index, position
   engine: DrumMachine
   pattern: PatternId
   voice: TrackId
-  index: number
+  index: number | null
   positions: number[]
   euclidean: boolean
   onSelect: (step: number) => void
 }) {
   const [error, setError] = useState<{ index: number; message: string }>()
-  const step = positions.length ? engine.getDrumStep(pattern, voice, index) : null
+  const step = index === null ? null : engine.getDrumStep(pattern, voice, index)
   const accented = (step?.velocity ?? 0) >= 0.9
   const timing = step?.timing ?? { offset: 0, repeats: 1 }
-  return <section className="step-editor drum-step-editor">
-    <InspectorHeading scope={`Pattern ${pattern}`}>鼓步编辑</InspectorHeading>
+  return <>
     {positions.length ? <>
       <label className="inspector-field">当前步进
-        <select aria-label="当前步进" value={index} onChange={(event) => onSelect(Number(event.currentTarget.value))}>
+        <select aria-label="当前步进" value={index ?? ''} onChange={(event) => onSelect(Number(event.currentTarget.value))}>
+          <option value="" disabled>{euclidean ? '选择触发步' : '选择步进'}</option>
           {positions.map((position) => <option value={position} key={position}>第 {position + 1} 步</option>)}
         </select>
       </label>
-      {step ? <>
+      {index === null ? <p className="inspector-note">{euclidean ? '选择触发步后可调整重音和切分。' : '选择步进后可编辑鼓步。'}</p> : step ? <>
         <div className="drum-step-fields">
           <label className="inspector-field">切分起音
             <select aria-label="切分起音" value={timing.offset} onChange={(event) =>
@@ -62,5 +62,5 @@ export default function DrumStepEditor({ engine, pattern, voice, index, position
       </div>}
     </> : <p className="inspector-note">增加触发数后即可编辑鼓步。</p>}
     <InspectorFeedback message={error?.index === index ? error.message : ''} error />
-  </section>
+  </>
 }
