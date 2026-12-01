@@ -1,4 +1,8 @@
-import { defaultEuclidean, euclideanSourceStep, isEuclideanPulse, makeEuclideanCycle, retainEuclideanSourceSteps, updateEuclidean } from './euclidean'
+import { performEuclideanHit } from './euclideanPerformance'
+export { performEuclideanHit, macroRepeats } from './euclideanPerformance'
+import { compareRotations, type InterlockGoal } from './interlock'
+export type { InterlockGoal } from './interlock'
+import { defaultEuclidean, mutatePhrase, resolveEuclideanHit, makeEuclideanCycle, retainEuclideanSourceSteps, updateEuclidean } from './euclidean'
 import type { EuclideanParams, SequenceMode } from './euclidean'
 import { DrumAudio } from './audio'
 import { beatClockForAudio, nextBarBeat } from './beatClock'
@@ -11,7 +15,7 @@ import { blankTrack, convertStep, createProject, defaultBassTone, defaultTone, d
 import type { BassParameterId, BassRandom, BassStep, BreakBank, BreakSample, BreakStep } from './arrangement'
 import type { DrumStep, DrumTiming, InstrumentId, KitId, Mix, ParameterId, PatternId, PatternLength, Project, Step, Track, TrackConfig, TrackId } from './project'
 
-export { defaultEuclidean, makeEuclideanCycle, maxEuclideanSteps } from './euclidean'
+export { defaultEuclidean, makeEuclideanCycle, maxCluster, maxEuclideanSteps } from './euclidean'
 export type { EuclideanParams, SequenceMode } from './euclidean'
 export { createProject, describeTracks, kits, lengths, patternIds, trackVoices, voices } from './project'
 export { bassNotes, bassVoices, breakBanks, breakPhraseLengths, breakRhythms, maxBassSeed, maxBreakBytes, noteName, noteNames, scales } from './arrangement'
@@ -20,7 +24,7 @@ export type { DrumStep, DrumTiming, InstrumentId, KitId, Mix, ParameterId, Patte
 
 export type { BeatClock, BeatClockAnchor } from './beatClock'
 
-type BassPreviewScope = Readonly<{ pattern: PatternId; voice: TrackId; rotation: number }>
+type RotationPreviewScope = Readonly<{ pattern: PatternId; voice: TrackId; rotation: number }>
 
 export type Snapshot = Readonly<{
   status: 'idle' | 'ready' | 'playing' | 'interrupted'
@@ -30,7 +34,8 @@ export type Snapshot = Readonly<{
   sequenceStep: number | null
   revision: number
   breakError: string | null
-  bassPreview: BassPreviewScope | null
+  rotationPreview: RotationPreviewScope | null
+  bassPreview: RotationPreviewScope | null
 }>
 
 type ScheduledStep = {
@@ -51,13 +56,14 @@ export class DrumMachine {
   private project: Project
   private audio?: DrumAudio
   private trackNumber = 0
-  private bassPreview?: { track: Track; steps: (BassStep | null)[]; scope: BassPreviewScope }
+  private bassPreview?: { track: Track; steps: (BassStep | null)[]; scope: RotationPreviewScope }
   private bassUndo = new WeakMap<Track, { steps: Step[]; random?: BassRandom }>()
   private decodedSamples = new Map<TrackId, { sample: BreakSample; buffer: AudioBuffer | undefined }>()
   private sampleRequests = new Map<TrackId, symbol>()
   private preparing?: Promise<void>
   private timer?: ReturnType<typeof setInterval>
   private disposed = false
+  private performanceSeed = 0
   private playRequest = 0
   private beatClock?: BeatClock
   private nextBeat: number | null = null
@@ -75,7 +81,7 @@ export class DrumMachine {
     this.project = parseProject(project)
     this.clockTempo = this.project.tempo
     this.scheduledPattern = this.project.selectedPattern
-    this.snapshot = Object.freeze({ status: 'idle', pattern: this.project.selectedPattern, queued: null, step: null, sequenceStep: null, revision: 0, breakError: null, bassPreview: null })
+    this.snapshot = Object.freeze({ status: 'idle', pattern: this.project.selectedPattern, queued: null, step: null, sequenceStep: null, revision: 0, breakError: null, bassPreview: null, rotationPreview: null })
   }
 
   getSnapshot = () => this.snapshot
@@ -283,6 +289,7 @@ export class DrumMachine {
     this.sequenceStep = 0
     this.scheduledPattern = this.project.selectedPattern
     this.clockTempo = this.project.tempo
+    this.performanceSeed = Math.floor(Math.random() * 0x100000000)
     this.timer = setInterval(this.tick, interval)
     this.publish({ status: 'playing' })
     this.tick()
@@ -301,7 +308,7 @@ export class DrumMachine {
     this.pending = null
     this.plannedSwitch = undefined
     this.publish({
-      status: this.audio?.context.state === 'running' ? 'ready' : this.audio ? 'interrupted' : 'idle',
+      rotationPreview: null, status: this.audio?.context.state === 'running' ? 'ready' : this.audio ? 'interrupted' : 'idle',
       queued: null, step: null, sequenceStep: null,
     })
   }
@@ -384,7 +391,11 @@ export class DrumMachine {
     let hit = steps[step]
     if (voice.kind === 'drum' && track.mode === 'euclidean' && track.euclidean) {
       const slot = sequenceStep % track.euclidean.steps
-      hit = this.euclideanDrumStep(track, slot, track.euclidean)
+      const preview = this.snapshot.rotationPreview
+      const params = preview?.voice === voice.id && preview.pattern === pattern
+        ? { ...track.euclidean, rotation: preview.rotation } : track.euclidean
+      const written = this.euclideanDrumStep(track, slot, params)
+      hit = written && performEuclideanHit(written, params, sequenceStep, this.performanceSeed, pattern, voice.id)
     }
     const next = steps[(step + 1) % length]
     if (voice.kind === 'drum' && hit?.kind === 'drum') {
@@ -413,9 +424,11 @@ export class DrumMachine {
   }
 
   private euclideanDrumStep(track: Track, step: number, params: EuclideanParams): DrumStep | null {
-    if (!isEuclideanPulse(step, params)) return null
-    const source = euclideanSourceStep(step, params)
-    const velocity = track.euclideanAccents?.includes(source) ? 1 : 0.72
+    const hit = resolveEuclideanHit(step, params)
+    if (!hit) return null
+    const source = hit.sourceStep
+    const accented = track.euclideanAccents?.includes(source) || (hit.accent && !track.euclideanWeak?.includes(source))
+    const velocity = accented ? 1 : 0.72
     const timing = track.euclideanTimings?.[source]
     return timing ? { kind: 'drum', velocity, timing } : { kind: 'drum', velocity }
   }
@@ -440,7 +453,7 @@ export class DrumMachine {
     if (this.plannedSwitch && this.plannedSwitch.time <= now) this.plannedSwitch = undefined
     const changed = played.pattern !== this.project.selectedPattern
     this.project.selectedPattern = played.pattern
-    this.publish({ pattern: played.pattern, step: played.step, sequenceStep: played.sequenceStep, queued: this.pending ?? this.plannedSwitch?.pattern ?? null }, changed)
+    this.publish({ rotationPreview: this.snapshot.rotationPreview, pattern: played.pattern, step: played.step, sequenceStep: played.sequenceStep, queued: this.pending ?? this.plannedSwitch?.pattern ?? null }, changed)
   }
 
   queuePattern(pattern: PatternId) {
@@ -523,13 +536,19 @@ export class DrumMachine {
     if (track.kind !== 'drum') throw new Error('欧几里得编排仅适用于鼓轨')
     const previous = track.euclidean ?? defaultEuclidean
     const next = updateEuclidean(previous, changes)
-    if (next.steps === previous.steps && next.pulses === previous.pulses && next.rotation === previous.rotation) return
+    if (next.steps === previous.steps && next.pulses === previous.pulses && next.rotation === previous.rotation &&
+        next.cluster === previous.cluster && next.accentCount === previous.accentCount && next.accentRotation === previous.accentRotation &&
+        next.fillEvery === previous.fillEvery && next.fillUnit === previous.fillUnit && next.fillRepeats === previous.fillRepeats &&
+        next.weakChance === previous.weakChance && next.fillMacro === previous.fillMacro &&
+        next.mutation?.length === previous.mutation?.length &&
+        (next.mutation?.every((slot, i) => slot === previous.mutation?.[i]) ?? true)) return
     track.euclidean = next
     if (next.steps !== previous.steps || next.pulses !== previous.pulses) {
-      if (track.euclideanAccents) {
-        const accents = retainEuclideanSourceSteps(track.euclideanAccents, next)
-        if (accents.length) track.euclideanAccents = accents
-        else delete track.euclideanAccents
+      for (const key of ['euclideanAccents', 'euclideanWeak'] as const) {
+        if (!track[key]) continue
+        const accents = retainEuclideanSourceSteps(track[key], next)
+        if (accents.length) track[key] = accents
+        else delete track[key]
       }
       if (track.euclideanTimings) {
         const timings = track.euclideanTimings
@@ -541,28 +560,81 @@ export class DrumMachine {
     this.publish({}, true)
   }
 
+  mutateEuclidean(pattern: PatternId, voice: TrackId) {
+    const track = this.getTrack(pattern, voice)
+    if (track.mode !== 'euclidean' || !track.euclidean) throw new Error('请选择欧几里得鼓轨')
+    const mutation = mutatePhrase(track.euclidean)
+    if (!mutation) return false
+    this.setEuclidean(pattern, voice, { mutation })
+    return true
+  }
+
   getEuclideanCycle(pattern: PatternId, voice: TrackId) {
     const track = this.getTrack(pattern, voice)
     if (track.kind !== 'drum') throw new Error('欧几里得编排仅适用于鼓轨')
     return makeEuclideanCycle(track.euclidean ?? defaultEuclidean)
   }
 
+  compareTrackRotations(pattern: PatternId, voice: TrackId, reference: TrackId, goal: InterlockGoal) {
+    const target = this.getTrack(pattern, voice)
+    if (target.mode !== 'euclidean' || !target.euclidean) throw new Error('请选择欧几里得鼓轨')
+    if (voice === reference) throw new Error('请选择另一条参照轨')
+    const other = this.getTrack(pattern, reference)
+    const cycle = other.mode === 'euclidean' && other.euclidean
+      ? makeEuclideanCycle(other.euclidean)
+      : other.steps.slice(0, this.project.patterns[pattern].length).map(Boolean)
+    return compareRotations(target.euclidean, cycle, goal)
+  }
+
+  previewTrackRotation(pattern: PatternId, voice: TrackId, rotation: number) {
+    const track = this.getTrack(pattern, voice)
+    if (track.mode !== 'euclidean' || !track.euclidean || !Number.isInteger(rotation)
+      || rotation < 0 || rotation >= track.euclidean.steps) throw new Error('无效的鼓轨旋转')
+    this.publish({ rotationPreview: { pattern, voice, rotation } })
+  }
+
+  clearRotationPreview(pattern: PatternId, voice: TrackId) {
+    const preview = this.snapshot.rotationPreview
+    if (preview?.pattern === pattern && preview.voice === voice) this.publish({ rotationPreview: null })
+  }
+
   getEuclideanAccents(pattern: PatternId, voice: TrackId): number[] {
     const track = this.getTrack(pattern, voice)
     if (track.kind !== 'drum') throw new Error('欧几里得编排仅适用于鼓轨')
-    const { steps, rotation } = track.euclidean ?? defaultEuclidean
-    return track.euclideanAccents?.map((step) => (step + rotation) % steps) ?? []
+    const params = track.euclidean ?? defaultEuclidean
+    const accents: number[] = []
+    for (let index = 0; index < params.steps; index++) {
+      if (this.euclideanDrumStep(track, index, params)?.velocity === 1) accents.push(index)
+    }
+    return accents
   }
 
-  setEuclideanAccent(pattern: PatternId, voice: TrackId, step: number, accented: boolean) {
+  getEuclideanAccentOverride(pattern: PatternId, voice: TrackId, step: number) {
     const { track, sourceStep } = this.getEuclideanTarget(pattern, voice, step)
-    if (typeof accented !== 'boolean') throw new Error('无效的重音状态')
-    const accents = new Set(track.euclideanAccents)
-    if (accents.has(sourceStep) === accented) return
-    if (accented) accents.add(sourceStep)
-    else accents.delete(sourceStep)
-    if (accents.size) track.euclideanAccents = Array.from(accents)
-    else delete track.euclideanAccents
+    if (track.euclideanAccents?.includes(sourceStep)) return true
+    if (track.euclideanWeak?.includes(sourceStep)) return false
+    return null
+  }
+
+  setEuclideanAccent(pattern: PatternId, voice: TrackId, step: number, accented: boolean | null) {
+    const { track, sourceStep } = this.getEuclideanTarget(pattern, voice, step)
+    if (accented !== null && typeof accented !== 'boolean') throw new Error('无效的重音状态')
+    if (this.getEuclideanAccentOverride(pattern, voice, step) === accented) return
+    for (const key of ['euclideanAccents', 'euclideanWeak'] as const) {
+      const slots = new Set(track[key])
+      if (accented === (key === 'euclideanAccents')) slots.add(sourceStep)
+      else slots.delete(sourceStep)
+      if (slots.size) track[key] = [...slots]
+      else delete track[key]
+    }
+    this.publish({}, true)
+  }
+
+  resetEuclideanAccents(pattern: PatternId, voice: TrackId) {
+    const track = this.getTrack(pattern, voice)
+    if (!track.euclideanAccents && !track.euclideanWeak) return
+    delete track.euclideanAccents
+    delete track.euclideanWeak
     this.publish({}, true)
   }
 
@@ -570,10 +642,11 @@ export class DrumMachine {
     const track = this.getTrack(pattern, voice)
     const params = track.euclidean
     if (track.kind !== 'drum' || track.mode !== 'euclidean' || !params) throw new Error('请选择欧几里得鼓轨')
-    if (!Number.isInteger(step) || step < 0 || step >= params.steps || !isEuclideanPulse(step, params)) {
+    const hit = resolveEuclideanHit(step, params)
+    if (!Number.isInteger(step) || step < 0 || step >= params.steps || !hit) {
       throw new Error('只有触发步可以编辑')
     }
-    return { track, sourceStep: euclideanSourceStep(step, params) }
+    return { track, sourceStep: hit.sourceStep }
   }
 
   getDrumStep(pattern: PatternId, voice: TrackId, index: number): DrumStep | null {
@@ -622,7 +695,8 @@ export class DrumMachine {
     const track = this.getTrack(pattern, voice)
     if (track.mode === 'euclidean' && track.euclidean) {
       if (!track.euclidean.pulses) return
-      track.euclidean = { ...track.euclidean, pulses: 0 }
+      track.euclidean = updateEuclidean(track.euclidean, { pulses: 0 })
+      delete track.euclideanWeak
       delete track.euclideanAccents
       delete track.euclideanTimings
     } else {
@@ -897,10 +971,10 @@ export class DrumMachine {
 
   private publish(change: Partial<Snapshot>, edited = false) {
     const old = this.snapshot
-    const next = { ...old, ...change, revision: old.revision + Number(edited), bassPreview: this.bassPreview?.scope ?? null }
+    const next = { ...old, ...(edited && { rotationPreview: null }), ...change, revision: old.revision + Number(edited), bassPreview: this.bassPreview?.scope ?? null }
     if (next.revision === old.revision && next.status === old.status && next.pattern === old.pattern
       && next.step === old.step && next.sequenceStep === old.sequenceStep && next.queued === old.queued && next.breakError === old.breakError
-      && next.bassPreview === old.bassPreview) return
+      && next.bassPreview === old.bassPreview && next.rotationPreview === old.rotationPreview) return
     this.snapshot = Object.freeze(next)
     for (const listener of this.listeners) listener()
   }

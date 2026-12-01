@@ -524,3 +524,9 @@ kbd { font: inherit; border: 1px solid var(--line); padding: 0 3px; }
   .track-name { grid-template-columns: minmax(0, 1fr); }
   .track-open-icon { display: none; }
 }
+
+.interlock-row { display: grid; grid-template-columns: 3em 1fr; align-items: center; gap: 6px; font-size: .78rem; }
+.interlock-strip { display: grid; grid-template-columns: repeat(16, 1fr); height: 22px; border-block: 1px solid var(--divider); }
+.interlock-strip i { background: var(--inset); border-inline-end: 1px solid var(--divider); }
+.interlock-strip [data-hit="true"] { background: var(--accent); }
+.interlock-strip [data-both="true"] { background: var(--warm); border-bottom: 3px solid var(--ink); }

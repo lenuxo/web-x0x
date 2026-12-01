@@ -30,7 +30,7 @@ export type PatternLength = typeof lengths[number]
 export type DrumTiming = { offset: number; repeats: number }
 export type DrumStep = { kind: 'drum'; velocity: number; timing?: DrumTiming }
 export type Step = DrumStep | BassStep | BreakStep | null
-export type Track = { id: TrackId; kind: 'drum' | 'bass' | 'break'; steps: Step[]; bassRandom?: BassRandom; mode?: SequenceMode; euclidean?: EuclideanParams; euclideanAccents?: number[]; euclideanTimings?: Record<number, DrumTiming> }
+export type Track = { id: TrackId; kind: 'drum' | 'bass' | 'break'; steps: Step[]; bassRandom?: BassRandom; mode?: SequenceMode; euclidean?: EuclideanParams; euclideanAccents?: number[]; euclideanWeak?: number[]; euclideanTimings?: Record<number, DrumTiming> }
 export type Pattern = { length: PatternLength; tracks: Track[] }
 
 export const parameters = [
@@ -337,14 +337,16 @@ export function parseProject(value: unknown): Project {
           sequence.mode = 'euclidean'
           sequence.euclidean ??= { ...defaultEuclidean }
         } else requireValue(track.mode === undefined || track.mode === 'step', '编排模式')
-        if (track.euclideanAccents !== undefined) {
+        for (const key of ['euclideanAccents', 'euclideanWeak'] as const) {
+          if (track[key] === undefined) continue
           const params = sequence.euclidean
           requireValue(params, '欧几里得重音须有编排参数')
-          const values = readArray(track.euclideanAccents, '欧几里得重音')
+          const values = readArray(track[key], '欧几里得重音')
           requireValue(values.length <= params.steps, '欧几里得重音数量')
           const accents = Array.from(values, (value) => number(value, 0, params.steps - 1, '欧几里得重音步号'))
           requireValue(new Set(accents).size === accents.length && retainEuclideanSourceSteps(accents, params).length === accents.length, '欧几里得重音须对应有效触发')
-          if (accents.length) sequence.euclideanAccents = accents
+          if (key === 'euclideanWeak') requireValue(!accents.some((slot) => sequence.euclideanAccents?.includes(slot)), '重音与轻音覆盖冲突')
+          if (accents.length) sequence[key] = accents
         }
         if (track.euclideanTimings !== undefined) {
           const params = sequence.euclidean

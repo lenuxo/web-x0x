@@ -3,6 +3,8 @@ import { useId, useRef, useState } from 'react'
 import { defaultEuclidean, makeEuclideanCycle } from '../engine'
 import type { SequenceMode } from '../engine'
 import EuclideanEditor from '../EuclideanEditor'
+import DrumVariationCards from './DrumVariationCards'
+import EuclideanPerformanceCard from './EuclideanPerformanceCard'
 import StepEditor from './StepEditor'
 import DrumStepEditor from './DrumStepEditor'
 import { InspectorFeedback } from './controls'
@@ -52,10 +54,17 @@ export default function ArrangementPanel({ engine, track, sequence, name, patter
       </EditorCard>
       {isEuclidean && <EuclideanEditor params={params} cycle={cycle}
         playhead={engine.getTrackPlayhead(pattern, track.id)}
+        overrideCount={(sequence.euclideanAccents?.length ?? 0) + (sequence.euclideanWeak?.length ?? 0)}
+        onReset={() => engine.resetEuclideanAccents(pattern, track.id)}
         accents={engine.getEuclideanAccents(pattern, track.id)}
         selected={drumIndex ?? undefined} selectionMode={selectionMode} onSelect={onSelectStep}
         onAccent={(step, accented) => engine.setEuclideanAccent(pattern, track.id, step, accented)}
         onChange={(value) => { setClearedMode(undefined); engine.setEuclidean(pattern, track.id, value) }} />}
+      {isEuclidean && <EuclideanPerformanceCard params={params}
+        position={engine.getSnapshot().pattern === pattern ? engine.getSnapshot().sequenceStep : null}
+        onChange={changes => engine.setEuclidean(pattern, track.id, changes)} />}
+      {isEuclidean && <DrumVariationCards params={params} mutate={() => engine.mutateEuclidean(pattern, track.id)}
+        onChange={changes => engine.setEuclidean(pattern, track.id, changes)} />}
       <EditorCard title="单步编辑" size="wide" stepTarget detail={drumIndex === null ? undefined : `第 ${drumIndex + 1} 步`}>
         <DrumStepEditor engine={engine} pattern={pattern} voice={track.id}
           index={drumIndex} positions={positions} euclidean={isEuclidean} onSelect={onSelectStep} />

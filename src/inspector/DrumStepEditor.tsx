@@ -17,6 +17,7 @@ export default function DrumStepEditor({ engine, pattern, voice, index, position
   const [error, setError] = useState<{ index: number; message: string }>()
   const step = index === null ? null : engine.getDrumStep(pattern, voice, index)
   const accented = (step?.velocity ?? 0) >= 0.9
+  const override = euclidean && index !== null && step ? engine.getEuclideanAccentOverride(pattern, voice, index) : null
   const timing = step?.timing ?? { offset: 0, repeats: 1 }
   return <>
     {positions.length ? <>
@@ -45,7 +46,9 @@ export default function DrumStepEditor({ engine, pattern, voice, index, position
           <button className="button" type="button" aria-pressed={accented} onClick={() => {
             if (euclidean) engine.setEuclideanAccent(pattern, voice, index, !accented)
             else engine.setStep(pattern, voice, index, { ...step, velocity: accented ? 0.72 : 1 })
-          }}><Diamond aria-hidden="true" />重音</button>
+          }}><Diamond aria-hidden="true" />{euclidean ? `${override === null ? '自动' : '手工'} · ${accented ? '重音' : '轻音'}` : '重音'}</button>
+          {euclidean && override !== null && <button className="button" type="button"
+            onClick={() => engine.setEuclideanAccent(pattern, voice, index, null)}>此步恢复自动</button>}
           <button className="button" type="button" onClick={async () => {
             setError(undefined)
             try { await engine.previewDrumStep(pattern, voice, index) }

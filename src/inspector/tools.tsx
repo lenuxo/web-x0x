@@ -1,6 +1,7 @@
 import { FileAudio, ListMusic, SlidersHorizontal, WandSparkles } from 'lucide-react'
 import type { ReactNode } from 'react'
 import type { DrumMachine, Pattern, PatternId, TrackConfig } from '../engine'
+import TrackInterlock from './TrackInterlock'
 import ArrangementPanel from './ArrangementPanel'
 import BassEuclidean from './BassEuclidean'
 import BassGenerator from './BassGenerator'
@@ -44,6 +45,9 @@ type Tool = {
 
 export const editorTools: readonly Tool[] = [
   { id: 'arrangement', label: '步进编排', group: 'arrangement', scope: 'pattern', write: 'live', render: (context) => <ArrangementPanel {...context} /> },
+  { id: 'interlock', label: '轨道配合', group: 'arrangement', scope: 'pattern', write: 'preview',
+    supports: ({ track, sequence }) => track.kind === 'drum' && sequence.mode === 'euclidean',
+    render: context => <TrackInterlock {...context} /> },
   { id: 'tb3po', label: 'TB-3PO', group: 'generator', scope: 'pattern', write: 'command', supports: ({ track }) => track.kind === 'bass',
     render: ({ engine, track, pattern }) => track.kind === 'bass' && <BassGenerator engine={engine} track={track} pattern={pattern} /> },
   { id: 'bass-euclidean', label: '欧几里得重排', group: 'generator', scope: 'pattern', write: 'preview', supports: ({ track }) => track.kind === 'bass',

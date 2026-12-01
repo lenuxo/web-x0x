@@ -1,6 +1,6 @@
 import { Diamond } from 'lucide-react'
 import type { CSSProperties } from 'react'
-import { maxEuclideanSteps } from './engine'
+import { maxCluster, maxEuclideanSteps } from './engine'
 import type { EuclideanParams } from './engine'
 import { InspectorRange } from './inspector/controls'
 import EditorCard from './inspector/EditorCard'
@@ -86,7 +86,9 @@ function CyclePreview({ cycle, params, ...stepProps }: Preview) {
   )
 }
 
-export default function EuclideanEditor({ params, cycle, playhead, accents, onAccent, selected, selectionMode, onSelect, onChange }: Preview & {
+export default function EuclideanEditor({ params, cycle, playhead, accents, onAccent, selected, selectionMode, onSelect, onChange, overrideCount, onReset }: Preview & {
+  overrideCount: number
+  onReset: () => void
   onChange: (params: Partial<EuclideanParams>) => void
 }) {
   const fields = [
@@ -101,7 +103,7 @@ export default function EuclideanEditor({ params, cycle, playhead, accents, onAc
         selected={selected} selectionMode={selectionMode} onSelect={onSelect} />
       <p className="inspector-note">{selectionMode ? '点按触发步进行单步编辑。' : '点按触发步切换重音。'}</p>
     </EditorCard>
-    <EditorCard title="欧几里得参数" actions={<div className="inspector-actions" role="group" aria-label="欧几里得预设">
+    <EditorCard title="节奏骨架" actions={<div className="inspector-actions" role="group" aria-label="欧几里得预设">
       {presets.map(({ label, steps, pulses }) => (
         <button className="button mode" key={label} aria-label={`${label} ${pulses}/${steps}`}
           onClick={() => onChange({ steps, pulses, rotation: 0 })}>{label}</button>
@@ -111,6 +113,19 @@ export default function EuclideanEditor({ params, cycle, playhead, accents, onAc
         <InspectorRange key={key} label={label} min={min} max={max} value={params[key]}
           display={`${key === 'rotation' ? '+' : ''}${params[key]}`} onChange={(value) => onChange({ [key]: value })} />
       ))}
+      <InspectorRange label="句尾聚集" min={0} max={maxCluster(params.steps, params.pulses)}
+        value={params.cluster ?? 0} display={params.cluster ? `让出 ${params.cluster} 格` : '均匀'}
+        onChange={(cluster) => onChange({ cluster })} />
+    </EditorCard>
+    <EditorCard title="重音" detail={`实际 ${accents.length} / ${params.pulses} 击`}
+      actions={<button className="button" type="button" disabled={!overrideCount} onClick={onReset}>
+        恢复全部自动{overrideCount > 0 && `（${overrideCount}）`}
+      </button>}>
+      <InspectorRange label="自动重音数" min={0} max={params.pulses} value={params.accentCount ?? 0}
+        display={`${params.accentCount ?? 0} 击`} onChange={(accentCount) => onChange({ accentCount })} />
+      <InspectorRange label="重音偏移" min={0} max={Math.max(0, params.pulses - 1)} value={params.accentRotation ?? 0}
+        display={`+${params.accentRotation ?? 0} 击`} onChange={(accentRotation) => onChange({ accentRotation })} />
+      <p className="inspector-note">偏移一击会将重音移到下一次敲击。手工指定的轻重优先。</p>
     </EditorCard>
   </>
 }

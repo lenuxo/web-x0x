@@ -144,3 +144,89 @@ test('drum timing is per step, survives rotation and project reload, and clears 
   restored.setDrumTiming('A', 'kick', 0, { offset: 0, repeats: 1 })
   assert.equal(restored.getDrumStep('A', 'kick', 0).timing, undefined)
 })
+
+test('every cluster level preserves hit count and moves the first hit by one slot', () => {
+  for (let steps = 2; steps <= 64; steps++) {
+    for (let pulses = 2; pulses <= steps; pulses++) {
+      for (let cluster = 0; cluster <= steps - pulses; cluster++) {
+        const hits = hitSteps(makeEuclideanCycle({ steps, pulses, rotation: 0, cluster }))
+        assert.equal(hits.length, pulses)
+        assert.equal(hits[0], cluster + 1)
+      }
+    }
+  }
+})
+
+test('nested accents rotate by hit and overrides and retriggers travel with the phrase', () => {
+  const machine = new DrumMachine()
+  machine.setTrackSequenceMode('A', 'kick', 'euclidean')
+  machine.setEuclidean('A', 'kick', { steps: 16, pulses: 7, accentCount: 3 })
+  assert.deepEqual(machine.getEuclideanAccents('A', 'kick'), [0, 7, 12])
+  machine.setEuclidean('A', 'kick', { accentRotation: 1 })
+  assert.deepEqual(machine.getEuclideanAccents('A', 'kick'), [3, 10, 14])
+  const timing = { offset: 1, repeats: 3 }
+  machine.setDrumTiming('A', 'kick', 10, timing)
+  machine.setEuclideanAccent('A', 'kick', 10, false)
+  machine.setEuclideanAccent('A', 'kick', 0, true)
+  machine.setEuclidean('A', 'kick', { cluster: 9, rotation: 3 })
+  machine.copyPattern('A', 'B')
+  const restored = new DrumMachine(JSON.parse(JSON.stringify(machine.exportProject())))
+  assert.deepEqual(restored.getDrumStep('A', 'kick', 0), { kind: 'drum', velocity: 0.72, timing })
+  assert.deepEqual(restored.getEuclideanAccents('A', 'kick'), [2, 12, 13])
+  restored.setEuclideanAccent('A', 'kick', 0, null)
+  assert.equal(restored.getDrumStep('A', 'kick', 0).velocity, 1)
+  restored.resetEuclideanAccents('A', 'kick')
+  assert.deepEqual(restored.getEuclideanAccents('A', 'kick'), [0, 2, 13])
+  assert.deepEqual(restored.getEuclideanAccents('B', 'kick'), [2, 12, 13])
+  restored.clearTrackSteps('B', 'kick')
+  assert.deepEqual(new DrumMachine(restored.exportProject()).getEuclideanAccents('B', 'kick'), [])
+})
+
+test('interlock scores every rotation over the full joint period, including coprime lengths', () => {
+  const machine = new DrumMachine()
+  machine.setTrackSequenceMode('A', 'snare', 'euclidean')
+  machine.setTrackSequenceMode('A', 'kick', 'euclidean')
+  machine.setEuclidean('A', 'kick', { steps: 16, pulses: 4, rotation: 1 })
+  for (const [steps, pulses, cluster, period] of [[12, 5, 2, 48], [13, 5, 0, 208], [63, 17, 11, 1008]]) {
+    machine.setEuclidean('A', 'snare', { steps, pulses, cluster, rotation: 3 })
+    for (const goal of ['align', 'avoid']) {
+      const result = machine.compareTrackRotations('A', 'snare', 'kick', goal)
+      assert.equal(result.period, period)
+      const counts = Array.from({ length: steps }, (_, rotation) => {
+        const cycle = makeEuclideanCycle({ steps, pulses, cluster, rotation })
+        let count = 0
+        for (let t = 0; t < period; t++) if (cycle[t % steps] && result.reference[t % 16]) count++
+        return count
+      })
+      const best = goal === 'avoid' ? Math.min(...counts) : Math.max(...counts)
+      assert.equal(result.current, counts[3])
+      assert.equal(result.best, best)
+      const ordered = Array.from({ length: steps }, (_, i) => (3 + i) % steps)
+      assert.deepEqual(result.rotations, ordered.filter(rotation => counts[rotation] === best))
+    }
+  }
+})
+
+test('rotation audition is scoped and transient; applying only changes target rotation', () => {
+  const machine = new DrumMachine()
+  machine.setTrackSequenceMode('A', 'snare', 'euclidean')
+  const before = machine.exportProject()
+  const revision = machine.getSnapshot().revision
+  const result = machine.compareTrackRotations('A', 'snare', 'kick', 'avoid')
+  const rotation = result.rotations[0]
+  assert.notEqual(rotation, 0)
+  machine.previewTrackRotation('A', 'snare', rotation)
+  assert.deepEqual(machine.getSnapshot().rotationPreview, { pattern: 'A', voice: 'snare', rotation })
+  assert.equal(machine.getSnapshot().revision, revision)
+  assert.deepEqual(machine.exportProject(), before)
+  machine.clearRotationPreview('B', 'snare')
+  assert.ok(machine.getSnapshot().rotationPreview)
+  machine.stop()
+  assert.equal(machine.getSnapshot().rotationPreview, null)
+  machine.previewTrackRotation('A', 'snare', rotation)
+  machine.setEuclidean('A', 'snare', { rotation })
+  before.patterns.A.tracks.find(t => t.id === 'snare').euclidean.rotation = rotation
+  assert.deepEqual(machine.exportProject(), before)
+  assert.equal(machine.getSnapshot().rotationPreview, null)
+  assert.throws(() => machine.compareTrackRotations('A', 'snare', 'snare', 'align'))
+})
