@@ -1,3 +1,5 @@
+import { normalizePerformance, type Expression, type Performance } from './live'
+import { readLocks, type StepLocks } from './protection'
 import { defaultEuclidean, readEuclidean, retainEuclideanSourceSteps } from './euclidean'
 import type { EuclideanParams, SequenceMode } from './euclidean'
 import { bassParameters, bassVoices, breakBanks, breakPhraseLengths, breakRhythms, breakVoice, defaultBassGenerator, defaultBreakGenerator, maxBassNote, maxBassSeed, maxBreakBytes, minBassNote, scales } from './arrangement'
@@ -30,7 +32,7 @@ export type PatternLength = typeof lengths[number]
 export type DrumTiming = { offset: number; repeats: number }
 export type DrumStep = { kind: 'drum'; velocity: number; timing?: DrumTiming }
 export type Step = DrumStep | BassStep | BreakStep | null
-export type Track = { id: TrackId; kind: 'drum' | 'bass' | 'break'; steps: Step[]; bassRandom?: BassRandom; mode?: SequenceMode; euclidean?: EuclideanParams; euclideanAccents?: number[]; euclideanWeak?: number[]; euclideanTimings?: Record<number, DrumTiming> }
+export type Track = { expression?: Record<number, Expression>; locks?: StepLocks; id: TrackId; kind: 'drum' | 'bass' | 'break'; steps: Step[]; bassRandom?: BassRandom; mode?: SequenceMode; euclidean?: EuclideanParams; euclideanAccents?: number[]; euclideanWeak?: number[]; euclideanTimings?: Record<number, DrumTiming> }
 export type Pattern = { length: PatternLength; tracks: Track[] }
 
 export const parameters = [
@@ -40,13 +42,18 @@ export const parameters = [
 ] as const
 export type ParameterId = typeof parameters[number]['id']
 export type Tone = Record<ParameterId, number>
-export type Mix = { mute: boolean; solo: boolean }
+export type Mix = { mute: boolean; solo: boolean; level?: number; pan?: number; send?: number }
+export type Scene = { mixes: Record<string, Mix>; live: Performance }
+export type Section = { pattern: PatternId; repeats: number; scene?: Scene }
+export type Song = { sections: Section[]; loop: boolean; seed: number }
 export type TrackConfig = { id: TrackId; mix: Mix } & (
   | { kind: 'drum'; instrument: VoiceId; kit: KitId; tones: Record<KitId, Tone> }
   | { kind: 'bass'; instrument: BassId; tone: BassTone; generator: BassGenerator }
   | { kind: 'break'; instrument: 'break'; level: number; sample: BreakSample | null; sampleB: BreakSample | null; markers: Record<BreakBank, number[] | null>; generator: BreakGenerator }
 )
 export type Project = {
+  title?: string
+  song?: Song
   version: 4
   tempo: number
   master: number
@@ -153,7 +160,10 @@ export function readStep(value: unknown, kind: Track['kind']): Step {
     case 'bass': {
       const { accent, slide } = step
       requireValue(typeof accent === 'boolean' && typeof slide === 'boolean', '303 重音或滑音')
-      return { kind, note: number(step.note, minBassNote, maxBassNote, '303 音高'), accent, slide }
+      const override = step.accentOverride
+      requireValue(override === undefined || typeof override === 'boolean' && override === accent, '303 手工重音')
+      return { kind, note: number(step.note, minBassNote, maxBassNote, '303 音高'), accent, slide,
+        ...(override !== undefined && { accentOverride: override }) }
     }
     case 'break': {
       requireValue(oneOf([1, 2, 3, 4, 8, 16, 32], step.repeats), '切片重复次数')
@@ -243,10 +253,36 @@ function oneOf<const T>(items: readonly T[], value: unknown): value is T {
   return items.includes(value as T)
 }
 
-function readMix(value: unknown, id: string): Mix {
-  const { mute, solo } = record(value, id)
+export function readMix(value: unknown, id: string): Mix {
+  const { mute, solo, level, pan, send } = record(value, id)
   requireValue(typeof mute === 'boolean' && typeof solo === 'boolean', id)
-  return { mute, solo }
+  return { mute, solo,
+    ...(level !== undefined && { level: number(level, 0, 150, '推子') }),
+    ...(pan !== undefined && { pan: number(pan, -100, 100, '声像') }),
+    ...(send !== undefined && { send: number(send, 0, 100, '发送') }) }
+}
+
+export function readSong(value: unknown): Song {
+  const song = record(value, '编曲')
+  const sections = readArray(song.sections, '段落')
+  requireValue(sections.length <= 128 && typeof song.loop === 'boolean', '编曲长度或循环')
+  return { loop: song.loop, seed: number(song.seed, 0, 0xffffffff, '编曲种子'), sections: sections.map(raw => {
+    const data = record(raw, '段落')
+    requireValue(oneOf(patternIds, data.pattern), '段落 Pattern')
+    const row: Section = { pattern: data.pattern, repeats: number(data.repeats, 1, 32, '重复次数') }
+    if (data.scene !== undefined) {
+      const scene = record(data.scene, '场景')
+      const mixes = Object.fromEntries(Object.entries(record(scene.mixes, '场景混音')).map(([id, v]) => [id, readMix(v, id)]))
+      const live = record(scene.live, '场景演奏')
+      for (const key of ['macroBypass','modulationBypass','grooveBypass']) requireValue(typeof live[key] === 'boolean', '场景旁路')
+      for (const control of Object.values(record(live.voices, '场景声部'))) {
+        requireValue(typeof record(control, '演奏控制').bypass === 'boolean', '声部旁路')
+      }
+      row.scene = { mixes, live: normalizePerformance(live as Performance) }
+    }
+    return row
+  }) }
+
 }
 
 function readTone<T extends string>(value: unknown, fields: readonly { id: T; min: number; max: number }[]) {
@@ -331,6 +367,21 @@ export function parseProject(value: unknown): Project {
       requireValue(steps.length === 64, `Pattern ${id}/${trackId} 的步进`)
       const sequence: Track = { id: trackId, kind, steps: Array.from(steps, (step) => readStep(step, kind)) }
       if (version === 4) {
+        if (track.expression !== undefined) {
+          for (const [key, raw] of Object.entries(record(track.expression, '演奏参数'))) {
+            const slot = number(Number(key), 0, 63, '演奏步号')
+            requireValue(String(slot) === key && sequence.steps[slot], '演奏参数须对应有效步进')
+            const entry = record(raw, '演奏事件')
+            const shift = number(entry.shift, slot % 16 ? -0.2 : 0, 0.53, '演奏偏移', false)
+            const span = number(entry.span, 0.4, 1.6, '演奏时长', false)
+            const expression: Expression = { shift, span }
+            if (entry.cutoff !== undefined) {
+              requireValue(kind === 'bass', '滤波调制须对应贝斯')
+              expression.cutoff = number(entry.cutoff, 100, 4000, '演奏截止频率')
+            }
+            ;(sequence.expression ??= {})[slot] = expression
+          }
+        }
         if (track.euclidean !== undefined) sequence.euclidean = readEuclidean(track.euclidean)
         if (track.mode === 'euclidean') {
           requireValue(kind === 'drum', '欧几里得模式仅适用于鼓轨')
@@ -366,11 +417,18 @@ export function parseProject(value: unknown): Project {
         const { seed, state } = record(track.bassRandom, '303 随机状态')
         sequence.bassRandom = { seed: number(seed, 0, maxBassSeed, '种子'), state: number(state, 1, maxBassSeed, '随机状态') }
       }
+      if (version === 4 && track.locks !== undefined) sequence.locks = readLocks(track.locks, sequence)
       return sequence
     })
     return [id, { length: pattern.length, tracks: sequences }]
   })) as Project['patterns']
-  return { version: 4, tempo, master, selectedPattern, tracks, patterns }
+  const result: Project = { version: 4, tempo, master, selectedPattern, tracks, patterns }
+  if (project.title !== undefined) {
+    requireValue(typeof project.title === 'string' && project.title.trim().length && project.title.length <= 80, '工程名')
+    result.title = project.title.trim()
+  }
+  if (project.song !== undefined) result.song = readSong(project.song)
+  return result
 }
 
 function readArray(value: unknown, field: string): unknown[] {

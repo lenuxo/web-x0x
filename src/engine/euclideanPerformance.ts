@@ -13,11 +13,10 @@ function draw(seed: number, pattern: PatternId, voice: TrackId, position: number
 
 // Input is a written hit after application of both automatic and manual accents.
 export function performEuclideanHit(hit: DrumStep, params: EuclideanParams, position: number,
-  seed: number, pattern: PatternId, voice: TrackId): DrumStep | null {
+  seed: number, pattern: PatternId, voice: TrackId, macro = params.fillMacro ?? 0): DrumStep | null {
   const chance = params.weakChance ?? 100
   if (hit.velocity < 1 && chance < 100 && (chance === 0 || draw(seed, pattern, voice, position) >= chance / 100)) return null
   const every = params.fillEvery ?? 0
-  const macro = params.fillMacro ?? 0
   if (!every && !macro) return hit
   const unit = params.fillUnit === 'bar' ? 16 : params.steps
   const count = Math.floor(position / unit) + 1

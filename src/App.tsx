@@ -1,9 +1,13 @@
+import Studio from './workspace/Studio'
+import Library from './workspace/Library'
+import { useRecording } from './workspace/useRecording'
+import PerformanceView from './workspace/PerformanceView'
 import {
-  ArrowLeft, AudioLines, Copy, Download, FolderOpen, Minus, Play, Plus, Square,
+  ArrowLeft, AudioLines, Copy, Download, FolderOpen, Minus, Play, Plus, Redo2, Square, Undo2,
 } from 'lucide-react'
 import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react'
 import { Link, useLocation, useMatch, useNavigate } from 'react-router'
-import { describeTracks, kits, lengths, patternIds, trackVoices } from './engine'
+import { describeTracks, kits, lengths, patternIds, trackVoices, validateImport } from './engine'
 import TrackEditor from './inspector/TrackEditor'
 import { discardTrackDrafts } from './inspector/toolDraft'
 import type { ToolDraftStore } from './inspector/toolDraft'
@@ -45,13 +49,15 @@ function Tempo({ tempo, min, max, onChange }: { tempo: number; min: number; max:
 }
 
 export default function App({ session, example = false }: { session: Session; example?: boolean }) {
-  const { engine, warning, saveWarning } = session
+  const { engine } = session
+  const saveWarning = useSyncExternalStore(session.subscribe, session.getWarning)
   const playback = useSyncExternalStore(engine.subscribe, engine.getSnapshot)
   const [projectCache, updateProject] = useState(() => ({ revision: playback.revision, data: engine.exportProject() }))
   const project = projectCache.revision === playback.revision ? projectCache.data : engine.exportProject()
   if (projectCache.revision !== playback.revision) {
     updateProject({ revision: playback.revision, data: project })
   }
+  const [importVersion, setImportVersion] = useState(0)
   const [selectedId, setVoice] = useState<TrackId>('kick')
   const [trackAction, setTrackAction] = useState<{ kind: 'add' | 'change' | 'remove'; id?: TrackId }>({ kind: 'add' })
   const [instrument, setInstrument] = useState<InstrumentId>('kick')
@@ -66,7 +72,14 @@ export default function App({ session, example = false }: { session: Session; ex
   const [desktopView, setDesktopView] = useState<'split' | 'collapsed' | 'expanded'>('split')
   const [tools, setTools] = useState<Record<string, { group: ToolGroup; tool?: string }>>({})
   const [drafts] = useState<ToolDraftStore>(() => new Map())
-  const { ref: workspace, singlePane } = useWorkspaceBounds()
+  const performancePath = example ? '/euclidean-demo/perform' : '/perform'
+  const performing = !!useMatch(performancePath)
+  const recording = useRecording(engine)
+  const studioRoot = example ? '/euclidean-demo/studio/' : '/studio/'
+  const section = useMatch(studioRoot + ':tab')?.params.tab
+  const studio = section && ['song','mixer','export', ...(!example ? ['library'] : [])].includes(section) ? section : undefined
+  const capturing = ['armed','recording','preview'].includes(playback.capture.status)
+  const { ref: workspace, singlePane } = useWorkspaceBounds(performing || !!studio)
   const base = example ? '/euclidean-demo' : '/'
   const trackPath = example ? '/euclidean-demo/track/' : '/track/'
   const routeTrack = useMatch(`${trackPath}:trackId`)?.params.trackId
@@ -248,35 +261,77 @@ export default function App({ session, example = false }: { session: Session; ex
     }
   }
 
+  function opened() {
+    importRequest.current++
+    setImportVersion(n => n + 1)
+    setPages({})
+    setCursor(undefined)
+    setTools({})
+    setVoice('')
+    drafts.clear()
+    setDesktopView('split')
+    if (routeTrack) void navigate(base, { replace: true })
+    setNotice('')
+  }
+
   async function importProject(file?: File) {
     if (!file) return
     const request = ++importRequest.current
     try {
-      const contents = await file.text()
+      const candidate = await validateImport(JSON.parse(await file.text()))
       if (request !== importRequest.current) return
-      engine.loadProject(JSON.parse(contents))
-      setPages({})
-      setCursor(undefined)
-      setTools({})
-      setVoice('')
-      drafts.clear()
-      setDesktopView('split')
-      if (routeTrack) void navigate(base, { replace: true })
+      session.importProject(candidate)
+      opened()
       setNotice('已导入工程')
     } catch (error) {
       if (request === importRequest.current) setNotice(`导入失败 · ${errorText(error)}`)
     }
   }
 
-  function exportProject() {
-    const blob = new Blob([JSON.stringify(engine.exportProject(), null, 2)], { type: 'application/json' })
+  function download(contents: string, filename: string) {
+    const blob = new Blob([contents], { type: 'application/json' })
     const url = URL.createObjectURL(blob)
     const link = document.createElement('a')
     link.href = url
-    link.download = 'web-x0x.json'
+    link.download = filename
     link.click()
     setTimeout(() => URL.revokeObjectURL(url), 3000)
   }
+
+  function exportProject() {
+    download(JSON.stringify(engine.exportProject(), null, 2), 'web-x0x.json')
+  }
+
+  async function exportBackup() {
+    try {
+      const previous = await session.previous()
+      download(JSON.stringify(previous), 'web-x0x-backup.json')
+    } catch (error) {
+      setNotice(errorText(error))
+    }
+  }
+
+  useEffect(() => {
+    function keydown(event: KeyboardEvent) {
+      if (!(event.metaKey || event.ctrlKey) || event.altKey || event.key.toLowerCase() !== 'z') return
+      if (document.querySelector('dialog[open]') || (event.target instanceof HTMLElement &&
+        event.target.closest('textarea, select, input:not([type=range]), [contenteditable=true]'))) return
+      event.preventDefault()
+      engine.restoreEdit(event.shiftKey ? 'redo' : 'undo')
+    }
+    const finish = () => engine.groupEdits(false)
+    window.addEventListener('keydown', keydown)
+    window.addEventListener('pointerup', finish)
+    window.addEventListener('pointercancel', finish)
+    window.addEventListener('blur', finish)
+    return () => {
+      finish()
+      window.removeEventListener('keydown', keydown)
+      window.removeEventListener('pointerup', finish)
+      window.removeEventListener('pointercancel', finish)
+      window.removeEventListener('blur', finish)
+    }
+  }, [engine])
 
   function showCopy() {
     const remaining = patternIds.filter((id) => id !== editing)
@@ -308,14 +363,25 @@ export default function App({ session, example = false }: { session: Session; ex
     : <div className="empty-tracks">请选择或<button type="button" className="button add-track" onClick={() => manageTrack('add')}>添加声部</button></div>
 
   return (
-    <div className="shell" data-workspace={view}>
+    <div className="shell" data-workspace={performing ? 'performance' : view} onPointerDownCapture={event => {
+      if (event.target instanceof HTMLInputElement && event.target.type === 'range') engine.groupEdits(true)
+    }}>
       <header className="masthead">
         <div className="brand">
           <AudioLines size={22} aria-hidden="true" />
           <h1>Web X0X</h1>
-          <span className="subtitle">步进鼓机</span>
+          <Link className="button performance-link" to={performing ? base : performancePath} aria-pressed={performing}>
+            {performing ? '返回编排' : '演奏'}
+          </Link>
+          <Link className="button" to={studio ? base : studioRoot + 'song'} aria-pressed={!!studio}>
+            {studio ? '返回网格' : '编曲'}
+          </Link>
         </div>
         <div className="project-actions">
+          <button className="button" aria-label="撤销" title="撤销 (Ctrl / ⌘ Z)" disabled={!engine.canUndo}
+            onClick={() => engine.restoreEdit('undo')}><Undo2 /></button>
+          <button className="button" aria-label="重做" title="重做 (Ctrl / ⌘ Shift Z)" disabled={!engine.canRedo}
+            onClick={() => engine.restoreEdit('redo')}><Redo2 /></button>
           <button className="button" aria-label="导入工程" onClick={() => upload.current?.click()}>
             <FolderOpen aria-hidden="true" /><span>导入工程</span>
           </button>
@@ -324,7 +390,7 @@ export default function App({ session, example = false }: { session: Session; ex
           </button>
           <input ref={upload} type="file" accept=".json,application/json" hidden
             onChange={(event) => { const file = event.currentTarget.files?.[0]; event.currentTarget.value = ''; void importProject(file) }} />
-          <ProjectMore example={example} saveWarning={saveWarning} />
+          <ProjectMore onBackup={exportBackup} example={example} saveWarning={saveWarning} />
         </div>
       </header>
 
@@ -353,21 +419,24 @@ export default function App({ session, example = false }: { session: Session; ex
             <span>{playback.pattern} / {playback.step === null ? '—' : formatStep(playback.step)}</span>
             {playback.queued && <span className="queue-label" role="status">待切换 {playback.queued}</span>}
           </div>
+          {!!recording.rate && <Link className="recording-link" to={studioRoot + 'export'}>● REC {recording.seconds}s</Link>}
           <MasterVolume value={project.master} onChange={(value) => engine.setMaster(value)} />
         </section>
 
-        {(saveWarning || notice || warning || playback.breakError || playback.status === 'interrupted') && (
-          <p className="feedback" role="status">{saveWarning || notice || warning || playback.breakError || '音频已中断。点击重新播放继续。'}</p>
+        {(saveWarning || notice || playback.breakError || playback.status === 'interrupted') && (
+          <p className="feedback" role="status">{saveWarning || notice || playback.breakError || '音频已中断。点击重新播放继续。'}</p>
         )}
+        {session.failedSource !== null && <button className="button" onClick={() =>
+          download(session.failedSource ?? '', 'web-x0x-recovery.json')}>导出原始记录</button>}
         <section className="sequence-tools" aria-labelledby="pattern-title">
           <div className="pattern-bank">
             <h2 id="pattern-title">Pattern</h2>
             <div className="patterns" role="group" aria-label="Pattern 槽">
               {patternIds.map((id) => <button key={id} className="button slot" data-live={playback.pattern === id && playing}
-                aria-label={`Pattern ${id}`} aria-pressed={editing === id} onClick={() => engine.queuePattern(id)}>{id}</button>)}
+                aria-label={`Pattern ${id}`} disabled={capturing || playback.songRow !== null} aria-pressed={editing === id} onClick={() => engine.queuePattern(id)}>{id}</button>)}
             </div>
           </div>
-          <div className="sequence-actions">
+          {!performing && !studio && <div className="sequence-actions">
             <label className="length-control">长度
               <select aria-label="Pattern 长度" value={pattern.length}
                 onChange={(event) => engine.setPatternLength(editing, Number(event.currentTarget.value) as PatternLength)}>
@@ -376,10 +445,20 @@ export default function App({ session, example = false }: { session: Session; ex
             </label>
             <button className="button" onClick={showCopy}><Copy aria-hidden="true" />复制 Pattern</button>
             <button className="button add-track" onClick={() => manageTrack('add')}><Plus aria-hidden="true" />添加声部</button>
-          </div>
+          </div>}
         </section>
 
-        <WorkspaceLayout area={workspace} view={view} editor={inspector} overview={
+        {studio ? <div className="stage" ref={workspace}>
+          <Studio key={importVersion} engine={engine} project={project} tab={studio} root={studioRoot}
+            recording={recording} report={setNotice} library={!example && <Library session={session}
+              title={project.title ?? '我的工程'} changed={opened} backup={exportBackup} download={exportProject}
+              upload={() => upload.current?.click()} restore={async () => {
+                session.importProject(await session.previous())
+                opened()
+              }} />} />
+        </div> : performing ? <div className="stage" ref={workspace}>
+          <PerformanceView example={example} key={importVersion} engine={engine} project={project} />
+        </div> : <WorkspaceLayout area={workspace} view={view} editor={inspector} overview={
           <Sequencer engine={engine} grid={grid} compact={compact} editing={editing} pattern={pattern} page={page}
             tracks={tracks} configs={project.tracks} voice={voice} selectedStep={selectedStep} selectedCycle={selectedCycle} playingStep={playingStep}
             selectionMode={selectionMode} accentMode={accentMode} gridEnlarged={gridEnlarged}
@@ -391,7 +470,7 @@ export default function App({ session, example = false }: { session: Session; ex
               setGridEnlarged(!gridEnlarged)
             }}
             onAudition={audition} onOpenTrack={openEditor} onStep={changeStep} onEuclideanStep={selectStep} />
-        } />
+        } />}
       </main>
 
       <dialog ref={trackDialog} className="copy-dialog track-dialog" aria-labelledby="track-dialog-title">

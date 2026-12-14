@@ -37,9 +37,11 @@ function BassFields({ bass, active, set, preview }: {
       </select>
     </label>
     <div className="inspector-actions">
-      <button className="button" aria-pressed={bass.accent} onClick={() => set({ ...bass, accent: !bass.accent })}>
+      <button className="button" aria-pressed={bass.accent} onClick={() => set({ ...bass, accent: !bass.accent, accentOverride: !bass.accent })}>
         <Diamond aria-hidden="true" />重音
       </button>
+      {bass.accentOverride !== undefined && <button className="button"
+        onClick={() => set({ ...bass, accentOverride: undefined })}>解除重音覆盖</button>}
       <button className="button" aria-pressed={bass.slide} title="滑向相邻下一步的音符"
         onClick={() => set({ ...bass, slide: !bass.slide })}><ArrowUpRight aria-hidden="true" />滑音</button>
     </div>

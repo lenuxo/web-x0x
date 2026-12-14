@@ -1,6 +1,23 @@
+import { nextCursor, emptySong, type Cursor } from './song'
+import { renderSong } from './render'
+import { recordOutput } from './wav'
+import type { Scene, Song } from './project'
+export { emptySong, songSteps } from './song'
+export { encodeWav } from './wav'
+import { Capture, type CaptureState, type PlayedEvent } from './capture'
+import { initialPerformance, motionAt, neutral, normalizePerformance, type Performance } from './live'
+export { initialPerformance, initialVoice } from './live'
+export type { Performance, VoiceControl } from './live'
+export type { CaptureState } from './capture'
+import { PreviewSession, type PreviewSnapshot } from './preview'
+import { euclideanDrumStep, scheduleDrum, scheduleTrack } from './scheduling'
+import { assertAvailable, landingConflicts, protectBass, readLocks, type LockKind } from './protection'
+export type { LockKind, StepLocks } from './protection'
+export { generatedStepChanged } from './generation'
+import { copyProject, ProjectHistory } from './history'
 import { performEuclideanHit } from './euclideanPerformance'
 export { performEuclideanHit, macroRepeats } from './euclideanPerformance'
-import { compareRotations, type InterlockGoal } from './interlock'
+import { compareOnsets, compareRotations, type InterlockGoal } from './interlock'
 export type { InterlockGoal } from './interlock'
 import { defaultEuclidean, mutatePhrase, resolveEuclideanHit, makeEuclideanCycle, retainEuclideanSourceSteps, updateEuclidean } from './euclidean'
 import type { EuclideanParams, SequenceMode } from './euclidean'
@@ -9,9 +26,10 @@ import { beatClockForAudio, nextBarBeat } from './beatClock'
 import type { BeatClock } from './beatClock'
 import { bassParameters, breakBanks, breakParameters } from './arrangement'
 import { decodeBreak } from './instruments'
-import { makeBreakLine } from './bbgen'
-import { generateLine, mutateLine, newBassSeed, rearrangeLine } from './tb3po'
-import { blankTrack, convertStep, createProject, defaultBassTone, defaultTone, describeTracks, inRange, kits, lengths, makeTrack, parameters, parseProject, patternIds, readBassGenerator, readBreakGenerator, readBreakMarkers, readDrumTiming, readSample, readStep, trackVoices } from './project'
+import { buildBassLine, buildBreakLine, generatedStepChanged } from './generation'
+export type { BassRearrangement } from './tb3po'
+import { type BassRearrangement, moveBassGroup, rearrangeLine } from './tb3po'
+import { blankTrack, convertStep, createProject, defaultBassTone, defaultTone, describeTracks, inRange, kits, lengths, makeTrack, parameters, parseProject, patternIds, readMix, readSong, readBreakMarkers, readDrumTiming, readSample, readStep, trackVoices } from './project'
 import type { BassParameterId, BassRandom, BassStep, BreakBank, BreakSample, BreakStep } from './arrangement'
 import type { DrumStep, DrumTiming, InstrumentId, KitId, Mix, ParameterId, PatternId, PatternLength, Project, Step, Track, TrackConfig, TrackId } from './project'
 
@@ -20,13 +38,14 @@ export type { EuclideanParams, SequenceMode } from './euclidean'
 export { createProject, describeTracks, kits, lengths, patternIds, trackVoices, voices } from './project'
 export { bassNotes, bassVoices, breakBanks, breakPhraseLengths, breakRhythms, maxBassSeed, maxBreakBytes, noteName, noteNames, scales } from './arrangement'
 export type { BassGenerator, BassId, BassParameterId, BassStep, BreakBank, BreakGenerator, BreakSample, BreakStep } from './arrangement'
-export type { DrumStep, DrumTiming, InstrumentId, KitId, Mix, ParameterId, PatternId, PatternLength, Project, Step, TrackConfig, TrackId, VoiceId, Pattern } from './project'
+export type { Song, Section, Scene, DrumStep, DrumTiming, InstrumentId, KitId, Mix, ParameterId, PatternId, PatternLength, Project, Step, TrackConfig, TrackId, VoiceId, Pattern } from './project'
 
 export type { BeatClock, BeatClockAnchor } from './beatClock'
 
-type RotationPreviewScope = Readonly<{ pattern: PatternId; voice: TrackId; rotation: number }>
-
-export type Snapshot = Readonly<{
+export type Snapshot = Readonly<PreviewSnapshot & {
+  songRow: number | null
+  jump: number | null
+  capture: CaptureState
   status: 'idle' | 'ready' | 'playing' | 'interrupted'
   pattern: PatternId
   queued: PatternId | null
@@ -34,8 +53,6 @@ export type Snapshot = Readonly<{
   sequenceStep: number | null
   revision: number
   breakError: string | null
-  rotationPreview: RotationPreviewScope | null
-  bassPreview: RotationPreviewScope | null
 }>
 
 type ScheduledStep = {
@@ -43,26 +60,59 @@ type ScheduledStep = {
   step: number
   time: number
   sequenceStep: number
+  cursor?: Cursor
+  resume?: Cursor
+  jumped?: boolean
+  events?: PlayedEvent[]
   duration?: number
   beat?: number
   boundary?: { pattern: PatternId; sequenceStep: number }
+}
+
+function clearExpression(track: Track, length: number) {
+  if (!track.expression) return
+  for (let i = 0; i < length; i++) delete track.expression[i]
+  if (!Object.keys(track.expression).length) delete track.expression
 }
 
 const interval = 25
 const lookahead = 0.10
 const startDelay = 0.025
 
+// Validate external files before replacing any playing project or history.
+export async function validateImport(value: unknown): Promise<Project> {
+  const project = parseProject(value)
+  const checked = new Set<string>()
+  let decoder: OfflineAudioContext | undefined
+  for (const track of project.tracks) {
+    if (track.kind !== 'break') continue
+    for (const sample of [track.sample, track.sampleB]) {
+      if (!sample || checked.has(sample.base64)) continue
+      decoder ??= new OfflineAudioContext(1, 1, 44100)
+      await decodeBreak(decoder, sample)
+      checked.add(sample.base64)
+    }
+  }
+  return project
+}
+
 export class DrumMachine {
+  private history: ProjectHistory
   private project: Project
   private audio?: DrumAudio
   private trackNumber = 0
-  private bassPreview?: { track: Track; steps: (BassStep | null)[]; scope: RotationPreviewScope }
-  private bassUndo = new WeakMap<Track, { steps: Step[]; random?: BassRandom }>()
+  private preview = new PreviewSession()
+  private bassUndo = new WeakMap<Track, { steps: Step[]; expression?: Track['expression']; locks?: Track['locks']; random?: BassRandom }>()
   private decodedSamples = new Map<TrackId, { sample: BreakSample; buffer: AudioBuffer | undefined }>()
   private sampleRequests = new Map<TrackId, symbol>()
   private preparing?: Promise<void>
   private timer?: ReturnType<typeof setInterval>
   private disposed = false
+  private songCursor?: Cursor
+  private jump?: number
+  private ending?: number
+  private live = initialPerformance
+  private capture = new Capture()
   private performanceSeed = 0
   private playRequest = 0
   private beatClock?: BeatClock
@@ -79,9 +129,10 @@ export class DrumMachine {
 
   constructor(project: unknown = createProject()) {
     this.project = parseProject(project)
+    this.history = new ProjectHistory(this.project)
     this.clockTempo = this.project.tempo
     this.scheduledPattern = this.project.selectedPattern
-    this.snapshot = Object.freeze({ status: 'idle', pattern: this.project.selectedPattern, queued: null, step: null, sequenceStep: null, revision: 0, breakError: null, bassPreview: null, rotationPreview: null })
+    this.snapshot = Object.freeze({ songRow: null, jump: null, capture: this.capture.state, status: 'idle', pattern: this.project.selectedPattern, queued: null, step: null, sequenceStep: null, revision: 0, breakError: null, ...this.preview.snapshot() })
   }
 
   getSnapshot = () => this.snapshot
@@ -91,10 +142,41 @@ export class DrumMachine {
     return () => { this.listeners.delete(listener) }
   }
 
-  exportProject = () => structuredClone(this.project)
+  exportProject = () => copyProject(this.project)
+
+  get canUndo() { return this.history.canUndo }
+  get canRedo() { return this.history.canRedo }
+
+  groupEdits(active: boolean) { this.history.group(active) }
+
+  restoreEdit(direction: 'undo' | 'redo') {
+    if (this.songCursor) this.stop()
+    const project = this.history.move(direction)
+    if (!project) return false
+    project.selectedPattern = this.project.selectedPattern
+    const sameSources = project.tracks.length === this.project.tracks.length && project.tracks.every((track, i) => {
+      const old = this.project.tracks[i]
+      if (track.id !== old.id || track.instrument !== old.instrument) return false
+      return track.kind !== 'break' || (old.kind === 'break' && track.sample?.base64 === old.sample?.base64
+        && track.sampleB?.base64 === old.sampleB?.base64)
+    })
+    if (sameSources && this.snapshot.status === 'playing' && !this.sampleRequests.size) {
+      this.project = project
+      this.audio?.mix(project)
+      this.publish({}, true, false)
+    } else this.replaceProject(project)
+    return true
+  }
 
   loadProject(value: unknown) {
     const project = parseProject(value)
+    this.resetPerformance()
+    this.capture.clear()
+    this.history = new ProjectHistory(project)
+    this.replaceProject(project)
+  }
+
+  private replaceProject(project: Project) {
     this.stop()
     this.project = project
     this.sampleRequests.clear()
@@ -102,7 +184,7 @@ export class DrumMachine {
     this.audio?.clearBreakBuffers()
     this.scheduledPattern = project.selectedPattern
     this.audio?.mix(project)
-    this.publish({ pattern: project.selectedPattern, breakError: null }, true)
+    this.publish({ pattern: project.selectedPattern, breakError: null }, true, false)
   }
 
   listVoices() { return describeTracks(this.project.tracks) }
@@ -135,10 +217,14 @@ export class DrumMachine {
 
   removeTrack(id: TrackId) {
     const index = this.trackIndex(id)
-    if (this.bassPreview?.scope.voice === id) this.bassPreview = undefined
     this.project.tracks.splice(index, 1)
     for (const pattern of Object.values(this.project.patterns)) pattern.tracks.splice(index, 1)
     this.audio?.mix(this.project)
+    for (const { scene } of this.project.song?.sections ?? []) {
+      if (!scene) continue
+      delete scene.mixes[id]
+      delete scene.live.voices[id]
+    }
     this.forgetSample(id)
     this.publish({ breakError: this.breakFailure() }, true)
   }
@@ -148,7 +234,6 @@ export class DrumMachine {
     const index = this.trackIndex(id)
     const old = this.project.tracks[index]
     if (old.instrument === instrument) return
-    if (this.bassPreview?.scope.voice === id) this.bassPreview = undefined
     const replacement = makeTrack(id, instrument, old.kind === 'drum' ? old.kit : '909')
     replacement.mix = old.mix
     this.project.tracks[index] = replacement
@@ -157,6 +242,8 @@ export class DrumMachine {
       this.bassUndo.delete(track)
       delete track.bassRandom
       if (old.kind !== replacement.kind) {
+        delete track.expression
+        delete track.locks
         track.kind = replacement.kind
         if (replacement.kind !== 'drum') delete track.mode
         track.steps = track.steps.map((step, index) => convertStep(step, replacement.kind, index))
@@ -253,7 +340,7 @@ export class DrumMachine {
   }
 
   private async prepareAudio() {
-    this.audio ??= new DrumAudio(this.project)
+    this.audio ??= new DrumAudio(this.project, new AudioContext({ latencyHint: 'interactive' }))
     const { context } = this.audio
     context.onstatechange = () => {
       if (context.state !== 'running' && this.snapshot.status === 'playing') {
@@ -278,6 +365,124 @@ export class DrumMachine {
     }
   }
 
+  rename(title: string) {
+    const name = title.trim()
+    if (!name || name.length > 80) throw new Error('工程名须为 1–80 个字符')
+    this.project.title = name
+    this.publish({}, 'controls')
+  }
+
+  setSong(value: Song) {
+    const song = readSong(value)
+    if (this.songCursor) this.stop()
+    this.project.song = song
+    this.publish({}, 'controls')
+  }
+
+  snapshotScene(): Scene {
+    const mixes = Object.fromEntries(this.project.tracks.map(t => [t.id, { ...t.mix }]))
+    return { mixes, live: structuredClone(this.live) }
+  }
+
+  appendScene(pattern: PatternId) {
+    const song = this.project.song ?? emptySong
+    this.setSong({ ...song, sections: [...song.sections, { pattern, repeats: 1, scene: this.snapshotScene() }] })
+  }
+
+  async playSong(row = 0) {
+    const song = this.project.song
+    if (!song || !Number.isInteger(row) || !song.sections[row]) throw new Error('请先添加段落')
+    this.stop()
+    this.songCursor = { row, position: 0 }
+    this.publish({ songRow: row })
+    try { await this.play() } catch (error) {
+      this.stop()
+      throw error
+    }
+  }
+
+  queueSection(row: number | null) {
+    if (!this.songCursor || !this.audio || !this.project.song) return
+    if (row !== null && (!Number.isInteger(row) || !this.project.song.sections[row])) throw new Error('未知段落')
+    const now = this.audio.context.currentTime
+    this.publishPlayed(now)
+    const index = this.snapshot.step === null ? -1 : this.upcoming.findIndex(s => s.resume && s.time > now + 0.006)
+    if (index >= 0) {
+      const frame = this.upcoming[index]
+      this.audio.cancelSequence(frame.time)
+      this.upcoming.splice(index)
+      this.songCursor = frame.resume!
+      if (this.songCursor.position) {
+        this.audio.mix(this.project, false, frame.time, this.project.song.sections[this.songCursor.row].scene)
+      }
+      this.nextTime = frame.time
+      this.nextBeat = frame.beat ?? null
+      this.ending = undefined
+    }
+    if (row !== null) this.ending = undefined
+    this.jump = row ?? undefined
+    this.publish({ jump: row })
+    if (index >= 0) this.tick()
+  }
+
+  peak(id?: TrackId) { return this.audio?.peak(id) ?? 0 }
+
+  async record(onLimit: () => void) {
+    await this.prepare()
+    return recordOutput(this.audio!.context, this.audio!.output, onLimit)
+  }
+
+  renderSong(rate: 44100 | 48000 = 44100, tail = 1, signal?: AbortSignal) {
+    return renderSong(this.exportProject(), rate, tail, signal)
+  }
+
+  setPerformance(value: Performance) {
+    this.live = normalizePerformance(value)
+  }
+
+  resetPerformance() { this.live = initialPerformance }
+
+  async captureBars(bars: 1 | 2 | 4) {
+    if (this.capture.state.status !== 'idle') throw new Error('请先处理当前片段')
+    if (this.songCursor) throw new Error('请先停止编曲播放')
+    if (this.preview.current || this.snapshot.queued) throw new Error('请先结束试听或等待换段')
+    this.capture.arm(bars, this.project.tracks)
+    this.publish({})
+    try { await this.play() } catch (error) {
+      this.discardCapture()
+      throw error
+    }
+  }
+
+  getCapture() { return this.capture.result() }
+
+  discardCapture() {
+    if (this.capture.preview) this.stop()
+    this.capture.clear()
+    this.publish({})
+  }
+
+  async previewCapture() {
+    if (this.capture.state.status !== 'ready') throw new Error('请先完成捕获')
+    this.stop()
+    this.capture.audition(true)
+    this.publish({})
+    try { await this.play() } catch (error) {
+      this.stop()
+      throw error
+    }
+  }
+
+  writeCapture(target: PatternId) {
+    this.checkPattern(target)
+    const result = this.capture.result()
+    if (this.capture.preview) this.stop()
+    this.resetPerformance()
+    this.project.patterns[target] = result
+    this.capture.clear()
+    this.publish({}, true)
+  }
+
   async play() {
     if (this.snapshot.status === 'playing') return
     const request = ++this.playRequest
@@ -289,26 +494,35 @@ export class DrumMachine {
     this.sequenceStep = 0
     this.scheduledPattern = this.project.selectedPattern
     this.clockTempo = this.project.tempo
-    this.performanceSeed = Math.floor(Math.random() * 0x100000000)
+    this.performanceSeed = this.songCursor ? this.project.song!.seed : Math.floor(Math.random() * 0x100000000)
     this.timer = setInterval(this.tick, interval)
     this.publish({ status: 'playing' })
     this.tick()
   }
 
-  stop() {
+  stop() { this.finishPlayback(false) }
+
+  private finishPlayback(natural: boolean) {
+    this.preview.current = undefined
     this.playRequest++
-    this.bassPreview = undefined
     clearInterval(this.timer)
     this.timer = undefined
     if (this.audio) {
       this.publishPlayed(this.audio.context.currentTime)
-      this.audio.stop()
+      if (!natural) this.audio.stop()
     }
+    if (this.songCursor) this.audio?.mix(this.project)
+    this.songCursor = undefined
+    this.ending = undefined
+    this.jump = undefined
+    if (this.capture.preview) this.capture.audition(false)
+    if (this.capture.recording) this.capture.clear('已停止，未保留不完整的小节。')
     this.upcoming = []
     this.pending = null
     this.plannedSwitch = undefined
     this.publish({
-      rotationPreview: null, status: this.audio?.context.state === 'running' ? 'ready' : this.audio ? 'interrupted' : 'idle',
+      songRow: null, jump: null, pattern: this.project.selectedPattern,
+      status: this.audio?.context.state === 'running' ? 'ready' : this.audio ? 'interrupted' : 'idle',
       queued: null, step: null, sequenceStep: null,
     })
   }
@@ -331,6 +545,10 @@ export class DrumMachine {
     this.publishPlayed(now)
     if (this.snapshot.status !== 'playing') return
 
+    if (this.ending !== undefined) {
+      if (now >= this.ending) this.finishPlayback(true)
+      return
+    }
     const anchor = this.beatClock?.read()
     if (this.beatClock && !anchor) return
     const timeline = anchor ? beatClockForAudio(audio.context, anchor) : undefined
@@ -339,11 +557,13 @@ export class DrumMachine {
       this.clockTempo = anchor.bpm
       if (this.nextBeat === null || Math.abs(this.nextBeat - currentBeat) > 8) {
         if (this.nextBeat !== null) {
+          if (this.capture.recording) this.capture.clear('Link 拍点跳变，已取消捕获。')
           audio.cancelSequence(now)
           this.upcoming = []
           this.pending = this.snapshot.queued
           this.plannedSwitch = undefined
           this.scheduledPattern = this.project.selectedPattern
+          if (this.songCursor) this.songCursor = { row: this.snapshot.songRow ?? 0, position: 0 }
           this.sequenceStep = 0
         }
         this.nextBeat = nextBarBeat(timeline.beatAtTime(now + lookahead))
@@ -357,8 +577,29 @@ export class DrumMachine {
     }
     const duration = 15 / this.clockTempo
     // Advance elapsed steps after a stall without replaying them in a burst.
-    while (this.nextTime < now + lookahead) {
+    const advance = !!this.songCursor || this.project.tracks.some(v => this.live.voices[v.id]?.offset < 0) ||
+      (this.capture.preview ?? this.project.patterns[this.scheduledPattern]).tracks.some(t => t.expression)
+    while (this.nextTime < now + lookahead + (advance ? duration * 0.2 : 0)) {
       const time = this.nextTime
+      const song = this.project.song
+      const resume = this.songCursor && this.songCursor.position % 16 === 0 ? this.songCursor : undefined
+      const jumped = !!resume && this.jump !== undefined
+      if (jumped) {
+        this.songCursor = { row: this.jump!, position: 0 }
+        this.jump = undefined
+      }
+      const cursor = this.songCursor
+      if (cursor && song) {
+        const section = song.sections[cursor.row]
+        // Keep the end boundary available to a jump queued during the final bar.
+        if (cursor.position >= section.repeats * this.project.patterns[section.pattern].length) {
+          this.ending = time
+          break
+        }
+        this.scheduledPattern = section.pattern
+        this.sequenceStep = cursor.position
+        if (!cursor.position) audio.mix(this.project, false, Math.max(now, time), section.scene)
+      }
       const boundary = this.sequenceStep % 16 === 0
         ? { pattern: this.scheduledPattern, sequenceStep: this.sequenceStep }
         : undefined
@@ -369,68 +610,47 @@ export class DrumMachine {
         this.plannedSwitch = { pattern: this.scheduledPattern, step: 0, sequenceStep: 0, time }
         if (time < now) this.upcoming.push(this.plannedSwitch)
       }
-      const pattern = this.project.patterns[this.scheduledPattern]
+      const pattern = this.capture.preview ?? this.project.patterns[this.scheduledPattern]
       const step = this.sequenceStep % pattern.length
       if (time >= now) {
-        for (const [index, track] of pattern.tracks.entries()) {
-          this.scheduleTrack(audio, this.project.tracks[index], track, step, pattern.length, time, duration, this.sequenceStep, this.scheduledPattern)
-        }
+        const events = pattern.tracks.map((track, index) =>
+          this.scheduleTrack(audio, this.project.tracks[index], track, step, pattern.length, time, duration, this.sequenceStep, this.scheduledPattern))
+        this.upcoming.push({ pattern: this.scheduledPattern, step, time, boundary, duration, events, cursor, resume, jumped, beat: this.nextBeat ?? undefined, sequenceStep: this.sequenceStep })
       }
-      if (time >= now) this.upcoming.push({ pattern: this.scheduledPattern, step, time, boundary, duration, beat: this.nextBeat ?? undefined, sequenceStep: this.sequenceStep })
       this.sequenceStep++
       if (timeline && this.nextBeat !== null) {
         this.nextBeat += 0.25
         this.nextTime = Math.max(time + 0.001, timeline.timeAtBeat(this.nextBeat))
       } else this.nextTime += duration
+      if (cursor && song) {
+        this.songCursor = nextCursor(this.project, cursor, song.loop) ?? { ...cursor, position: cursor.position + 1 }
+      }
     }
     this.publishPlayed(now)
   }
 
   private scheduleTrack(audio: DrumAudio, voice: TrackConfig, track: Track, step: number, length: number, time: number, duration: number, sequenceStep: number, pattern: PatternId) {
-    const steps = this.bassPreview?.track === track ? this.bassPreview.steps : track.steps
-    let hit = steps[step]
-    if (voice.kind === 'drum' && track.mode === 'euclidean' && track.euclidean) {
-      const slot = sequenceStep % track.euclidean.steps
-      const preview = this.snapshot.rotationPreview
-      const params = preview?.voice === voice.id && preview.pattern === pattern
-        ? { ...track.euclidean, rotation: preview.rotation } : track.euclidean
-      const written = this.euclideanDrumStep(track, slot, params)
-      hit = written && performEuclideanHit(written, params, sequenceStep, this.performanceSeed, pattern, voice.id)
-    }
-    const next = steps[(step + 1) % length]
-    if (voice.kind === 'drum' && hit?.kind === 'drum') {
-      this.scheduleDrum(audio, voice, hit, time, duration, pattern)
-    } else if (voice.kind === 'bass' && hit?.kind === 'bass') {
-      const previous = sequenceStep > 0 ? steps[(step + length - 1) % length] : null
-      audio.triggerBass(voice.id, voice.tone, hit, previous?.kind === 'bass' && previous.slide ? previous.note : undefined,
-        time, duration, hit.slide && next?.kind === 'bass')
-    } else if (voice.kind === 'break' && hit?.kind === 'break') {
-      const limit = Math.min(hit.stretch?.slots ?? 2, 16 - step % 16)
-      let span = 1
-      while (span < limit && !track.steps[(step + span) % length]) span++
-      audio.triggerBreak(voice, hit, time, duration * 2, duration * span)
-    }
+    const scene = this.songCursor && this.project.song?.sections[this.songCursor.row].scene
+    const motion = this.capture.preview ? neutral : motionAt(scene?.live ?? (this.songCursor ? initialPerformance : this.live), voice.id, sequenceStep)
+    return scheduleTrack({ ...this.preview.playback(track, this.performanceSeed), motion }, audio, voice, track, step, length, time, duration, sequenceStep, pattern)
   }
 
-  private scheduleDrum(audio: DrumAudio, voice: Extract<TrackConfig, { kind: 'drum' }>, step: DrumStep, time: number, duration: number, pattern?: PatternId) {
-    const { id, kit, instrument, tones } = voice
-    const offset = (step.timing?.offset ?? 0) / 4
-    const repeats = step.timing?.repeats ?? 1
-    const spacing = (1 - offset) * duration / repeats
-    for (let hit = 0; hit < repeats; hit++) {
-      audio.trigger({ track: id, kit, voice: instrument, velocity: step.velocity, tone: tones[kit] },
-        time + offset * duration + hit * spacing, pattern === undefined, pattern)
-    }
-  }
-
-  private euclideanDrumStep(track: Track, step: number, params: EuclideanParams): DrumStep | null {
-    const hit = resolveEuclideanHit(step, params)
-    if (!hit) return null
-    const source = hit.sourceStep
-    const accented = track.euclideanAccents?.includes(source) || (hit.accent && !track.euclideanWeak?.includes(source))
-    const velocity = accented ? 1 : 0.72
-    const timing = track.euclideanTimings?.[source]
-    return timing ? { kind: 'drum', velocity, timing } : { kind: 'drum', velocity }
+  getDrumLayers(pattern: PatternId, voice: TrackId) {
+    const track = this.getTrack(pattern, voice)
+    const params = track.euclidean
+    if (!params || track.mode !== 'euclidean') throw new Error('请选择欧几里得鼓轨')
+    const base = makeEuclideanCycle({ ...params, mutation: undefined, fillMacro: 0 })
+    const mutated = makeEuclideanCycle({ ...params, fillMacro: 0 })
+    const position = this.snapshot.pattern === pattern ? this.snapshot.sequenceStep : null
+    const start = Math.floor((position ?? 0) / params.steps) * params.steps
+    return base.map((landing, i) => {
+      const written = euclideanDrumStep(track, i, params)
+      const source = resolveEuclideanHit(i, params)?.sourceStep
+      const manual = source !== undefined && Boolean(track.euclideanTimings?.[source] ||
+        track.euclideanAccents?.includes(source) || track.euclideanWeak?.includes(source))
+      const event = written && performEuclideanHit(written, params, start + i, this.performanceSeed, pattern, voice)
+      return { base: landing, mutated: mutated[i], manual, written: structuredClone(written), event: structuredClone(event) }
+    })
   }
 
   private refreshTrack(index: number) {
@@ -448,15 +668,24 @@ export class DrumMachine {
 
   private publishPlayed(now: number) {
     let played: ScheduledStep | undefined
-    while (this.upcoming.length && this.upcoming[0].time <= now) played = this.upcoming.shift()
+    while (this.upcoming.length && this.upcoming[0].time <= now) {
+      played = this.upcoming.shift()!
+      this.capture.advance(played.pattern, played.sequenceStep, played.events)
+    }
     if (!played) return
     if (this.plannedSwitch && this.plannedSwitch.time <= now) this.plannedSwitch = undefined
+    if (played.cursor) {
+      this.publish({ pattern: played.pattern, step: played.step, sequenceStep: played.sequenceStep, songRow: played.cursor.row,
+        jump: this.jump ?? (this.upcoming.some(s => s.jumped) ? this.snapshot.jump : null) })
+      return
+    }
     const changed = played.pattern !== this.project.selectedPattern
     this.project.selectedPattern = played.pattern
-    this.publish({ rotationPreview: this.snapshot.rotationPreview, pattern: played.pattern, step: played.step, sequenceStep: played.sequenceStep, queued: this.pending ?? this.plannedSwitch?.pattern ?? null }, changed)
+    this.publish({ pattern: played.pattern, step: played.step, sequenceStep: played.sequenceStep, queued: this.pending ?? this.plannedSwitch?.pattern ?? null }, changed && 'controls', false)
   }
 
   queuePattern(pattern: PatternId) {
+    if (this.songCursor || this.capture.preview || this.capture.recording) return
     this.checkPattern(pattern)
     if (this.snapshot.status === 'playing' && this.audio) {
       const now = this.audio.context.currentTime
@@ -481,13 +710,13 @@ export class DrumMachine {
       return
     }
     this.project.selectedPattern = pattern
-    this.publish({ pattern, queued: null }, true)
+    this.publish({ pattern, queued: null }, true, false)
   }
 
   setTempo(tempo: number) {
     if (!inRange(tempo, 40, 240)) throw new Error('速度须在 40–240 BPM 范围内')
     this.project.tempo = tempo
-    this.publish({}, true)
+    this.publish({}, 'controls')
   }
 
   setKit(id: TrackId, kit: KitId) {
@@ -498,21 +727,63 @@ export class DrumMachine {
     if (track.kit === kit) return
     track.kit = kit
     this.refreshTrack(index)
-    this.publish({}, true)
+    this.publish({}, 'controls')
+  }
+
+  private refreshMix() {
+    if (!this.audio) return
+    const now = this.audio.context.currentTime
+    this.publishPlayed(now)
+    const row = this.snapshot.songRow
+    const sections = this.project.song?.sections
+    this.audio.mix(this.project, false, now, row === null ? undefined : sections?.[row].scene)
+    for (const { time, cursor } of this.upcoming) {
+      if (cursor?.position === 0) this.audio.mix(this.project, false, time, sections?.[cursor.row].scene)
+    }
   }
 
   setMaster(level: number) {
     if (!inRange(level, 0, 100)) throw new Error('主音量须在 0–100 范围内')
     this.project.master = level
-    this.audio?.mix(this.project)
-    this.publish({}, true)
+    this.refreshMix()
+    this.publish({}, 'controls')
   }
 
   setStep(pattern: PatternId, voice: TrackId, step: number, hit: Step) {
     const track = this.getTrack(pattern, voice)
     if (!Number.isInteger(step) || !inRange(step, 0, this.project.patterns[pattern].length - 1)) throw new Error('步号超出范围')
     track.steps[step] = readStep(hit, track.kind)
-    this.discardBassPreview(track)
+    if (!hit && track.expression) {
+      delete track.expression[step]
+      if (!Object.keys(track.expression).length) delete track.expression
+    }
+    if (!hit && track.kind === 'bass' && track.locks) {
+      const remaining = Object.entries(track.locks).map(([key, slots]) => [key, slots.filter(i => i !== step)] as const)
+      track.locks = Object.fromEntries(remaining.filter(([, slots]) => slots.length))
+      if (!Object.keys(track.locks).length) delete track.locks
+    }
+    this.bassUndo.delete(track)
+    this.publish({}, true)
+  }
+
+  setStepLock(pattern: PatternId, voice: TrackId, slot: number, kind: LockKind, enabled: boolean) {
+    const track = this.getTrack(pattern, voice)
+    const slots = new Set(track.locks?.[kind])
+    if (slots.has(slot) === enabled) return
+    if (enabled) slots.add(slot)
+    else slots.delete(slot)
+    const locks = { ...track.locks, [kind]: [...slots] }
+    if (!slots.size) delete locks[kind]
+    if (Object.keys(locks).length) track.locks = readLocks(locks, track)
+    else delete track.locks
+    this.bassUndo.delete(track)
+    this.publish({}, true)
+  }
+
+  clearStepLocks(pattern: PatternId, voice: TrackId) {
+    const track = this.getTrack(pattern, voice)
+    if (!track.locks) return
+    delete track.locks
     this.bassUndo.delete(track)
     this.publish({}, true)
   }
@@ -542,6 +813,7 @@ export class DrumMachine {
         next.weakChance === previous.weakChance && next.fillMacro === previous.fillMacro &&
         next.mutation?.length === previous.mutation?.length &&
         (next.mutation?.every((slot, i) => slot === previous.mutation?.[i]) ?? true)) return
+    assertAvailable(landingConflicts(next, track.locks?.landing))
     track.euclidean = next
     if (next.steps !== previous.steps || next.pulses !== previous.pulses) {
       for (const key of ['euclideanAccents', 'euclideanWeak'] as const) {
@@ -563,7 +835,9 @@ export class DrumMachine {
   mutateEuclidean(pattern: PatternId, voice: TrackId) {
     const track = this.getTrack(pattern, voice)
     if (track.mode !== 'euclidean' || !track.euclidean) throw new Error('请选择欧几里得鼓轨')
-    const mutation = mutatePhrase(track.euclidean)
+    const params = track.euclidean
+    const mutation = mutatePhrase(params, track.locks?.landing && (positions =>
+      !landingConflicts({ ...params, mutation: positions }, track.locks?.landing).length))
     if (!mutation) return false
     this.setEuclidean(pattern, voice, { mutation })
     return true
@@ -579,23 +853,27 @@ export class DrumMachine {
     const target = this.getTrack(pattern, voice)
     if (target.mode !== 'euclidean' || !target.euclidean) throw new Error('请选择欧几里得鼓轨')
     if (voice === reference) throw new Error('请选择另一条参照轨')
+    return compareRotations(target.euclidean, this.referenceCycle(pattern, reference), goal, target.locks?.landing)
+  }
+
+  private referenceCycle(pattern: PatternId, reference: TrackId) {
     const other = this.getTrack(pattern, reference)
-    const cycle = other.mode === 'euclidean' && other.euclidean
+    return other.mode === 'euclidean' && other.euclidean
       ? makeEuclideanCycle(other.euclidean)
       : other.steps.slice(0, this.project.patterns[pattern].length).map(Boolean)
-    return compareRotations(target.euclidean, cycle, goal)
   }
 
   previewTrackRotation(pattern: PatternId, voice: TrackId, rotation: number) {
     const track = this.getTrack(pattern, voice)
     if (track.mode !== 'euclidean' || !track.euclidean || !Number.isInteger(rotation)
       || rotation < 0 || rotation >= track.euclidean.steps) throw new Error('无效的鼓轨旋转')
-    this.publish({ rotationPreview: { pattern, voice, rotation } })
+    assertAvailable(landingConflicts({ ...track.euclidean, rotation }, track.locks?.landing))
+    this.preview.current = { kind: 'rotation', track, scope: Object.freeze({ pattern, voice, rotation }) }
+    this.publish({})
   }
 
   clearRotationPreview(pattern: PatternId, voice: TrackId) {
-    const preview = this.snapshot.rotationPreview
-    if (preview?.pattern === pattern && preview.voice === voice) this.publish({ rotationPreview: null })
+    if (this.preview.current?.kind === 'rotation') this.cancelPreview(pattern, voice)
   }
 
   getEuclideanAccents(pattern: PatternId, voice: TrackId): number[] {
@@ -604,7 +882,7 @@ export class DrumMachine {
     const params = track.euclidean ?? defaultEuclidean
     const accents: number[] = []
     for (let index = 0; index < params.steps; index++) {
-      if (this.euclideanDrumStep(track, index, params)?.velocity === 1) accents.push(index)
+      if (euclideanDrumStep(track, index, params)?.velocity === 1) accents.push(index)
     }
     return accents
   }
@@ -655,7 +933,7 @@ export class DrumMachine {
     const params = track.mode === 'euclidean' ? track.euclidean : undefined
     const length = params?.steps ?? this.project.patterns[pattern].length
     if (!Number.isInteger(index) || index < 0 || index >= length) throw new Error('步号超出范围')
-    const step = params ? this.euclideanDrumStep(track, index, params) : track.steps[index]
+    const step = params ? euclideanDrumStep(track, index, params) : track.steps[index]
     return step?.kind === 'drum' ? structuredClone(step) : null
   }
 
@@ -682,7 +960,7 @@ export class DrumMachine {
     const step = this.getDrumStep(pattern, voice, index)
     const track = this.checkVoice(voice)
     if (!step || track.kind !== 'drum') return
-    await this.audition(track, (audio, time) => this.scheduleDrum(audio, track, step, time, 15 / this.project.tempo))
+    await this.audition(track, (audio, time) => scheduleDrum(audio, track, step, time, 15 / this.project.tempo))
   }
 
   getTrackPlayhead(pattern: PatternId, voice: TrackId) {
@@ -691,10 +969,24 @@ export class DrumMachine {
     return track.mode === 'euclidean' && track.euclidean ? this.snapshot.sequenceStep % track.euclidean.steps : this.snapshot.step
   }
 
+  freezeDrumPattern(pattern: PatternId, voice: TrackId) {
+    const track = this.getTrack(pattern, voice)
+    const params = track.euclidean
+    if (track.mode !== 'euclidean' || !params || track.kind !== 'drum') throw new Error('请选择欧几里得鼓轨')
+    const length = this.project.patterns[pattern].length
+    const written = Array.from({ length }, (_, index) =>
+      euclideanDrumStep(track, index % params.steps, params))
+    track.steps.splice(0, length, ...written)
+    clearExpression(track, length)
+    delete track.mode
+    this.publish({}, true)
+  }
+
   clearTrackSteps(pattern: PatternId, voice: TrackId) {
     const track = this.getTrack(pattern, voice)
     if (track.mode === 'euclidean' && track.euclidean) {
       if (!track.euclidean.pulses) return
+      delete track.locks
       track.euclidean = updateEuclidean(track.euclidean, { pulses: 0 })
       delete track.euclideanWeak
       delete track.euclideanAccents
@@ -702,9 +994,10 @@ export class DrumMachine {
     } else {
       if (!track.steps.some((step) => step !== null)) return
       if (track.kind === 'bass') {
-        this.discardBassPreview(track)
         this.rememberBass(track)
       }
+      if (track.kind === 'bass') delete track.locks
+      delete track.expression
       track.steps.fill(null)
       delete track.bassRandom
     }
@@ -723,56 +1016,84 @@ export class DrumMachine {
   generateBass(pattern: PatternId, voice: TrackId, settings?: unknown, { freshSeed = false } = {}) {
     const track = this.getTrack(pattern, voice)
     const config = this.checkBass(voice)
-    const generator = readBassGenerator(settings ?? config.generator)
-    if (freshSeed) generator.seed = newBassSeed(generator.seed)
-    const { length } = this.project.patterns[pattern]
-    const result = generateLine(length, generator)
-    config.generator = generator
+    const result = buildBassLine(track, this.project.patterns[pattern].length, settings ?? config.generator, freshSeed ? 'new' : 'seeded')
+    config.generator = result.generator
     return this.writeBassLine(track, result.steps, result.random)
   }
 
   mutateBass(pattern: PatternId, voice: TrackId, settings?: unknown) {
     const track = this.getTrack(pattern, voice)
     const config = this.checkBass(voice)
-    const generator = readBassGenerator(settings ?? config.generator)
-    const { length } = this.project.patterns[pattern]
-    const line = track.steps.slice(0, length).map((step) => step?.kind === 'bass' ? step : null)
-    const result = mutateLine(line, generator, track.bassRandom)
-    config.generator = generator
+    const result = buildBassLine(track, this.project.patterns[pattern].length, settings ?? config.generator, 'mutate')
+    config.generator = result.generator
     return this.writeBassLine(track, result.steps, result.random)
   }
 
-  getEuclideanBassLine(pattern: PatternId, voice: TrackId, rotation = 0) {
+  getEuclideanBassLine(pattern: PatternId, voice: TrackId, settings: number | BassRearrangement = 0) {
+    const result = this.inspectBassLine(pattern, voice, settings)
+    assertAvailable(result.conflicts)
+    return result.line
+  }
+
+  private bassSource(pattern: PatternId, voice: TrackId) {
     const track = this.getTrack(pattern, voice)
     this.checkBass(voice)
     const { length } = this.project.patterns[pattern]
-    const line = track.steps.slice(0, length).map((step) => step?.kind === 'bass' ? step : null)
-    return rearrangeLine(line, rotation)
+    const line = track.steps.slice(0, length).map(step => step?.kind === 'bass' ? step : null)
+    return { track, line }
   }
 
-  setBassEuclideanPreview(pattern: PatternId, voice: TrackId, rotation = 0) {
-    const steps = this.getEuclideanBassLine(pattern, voice, rotation)
+  inspectBassLine(pattern: PatternId, voice: TrackId, settings: number | BassRearrangement = 0) {
+    const { track, line } = this.bassSource(pattern, voice)
+    return protectBass(track, rearrangeLine(line, settings), true)
+  }
+
+  mutateBassRhythm(pattern: PatternId, voice: TrackId, settings: BassRearrangement) {
+    if (settings.mode === 'notes') throw new Error('请先选择保护滑音组或保留原句节奏')
+    const { track, line } = this.bassSource(pattern, voice)
+    const base = rearrangeLine(line, { ...settings, shift: 0, mutation: undefined })
+    return moveBassGroup(base, settings.mutation, track.locks && (mutation =>
+      !protectBass(track, rearrangeLine(line, { ...settings, mutation }), true).conflicts.length))
+  }
+
+  compareBassKick(pattern: PatternId, voice: TrackId, kick: TrackId, settings: BassRearrangement, goal: InterlockGoal) {
+    if (this.checkVoice(kick).instrument !== 'kick') throw new Error('请选择底鼓声部')
+    const { track, line: source } = this.bassSource(pattern, voice)
+    const line = rearrangeLine(source, { ...settings, shift: 0 })
+    const onsets = line.map((note, index) => Boolean(note && !line[(index + line.length - 1) % line.length]?.slide))
+    const shift = ((settings.shift % line.length) + line.length) % line.length
+    return compareOnsets(onsets, this.referenceCycle(pattern, kick), shift, goal, track.locks && (offset => {
+      const shifted = line.slice(line.length - offset).concat(line.slice(0, line.length - offset))
+      return !protectBass(track, shifted, true).conflicts.length
+    }))
+  }
+
+  setBassEuclideanPreview(pattern: PatternId, voice: TrackId, settings: number | BassRearrangement = 0) {
+    const steps = this.getEuclideanBassLine(pattern, voice, settings)
     if (!steps.some(Boolean)) throw new Error('请先写入或生成贝斯线')
+    const rotation = typeof settings === 'number' ? settings : settings.rotation
     const scope = Object.freeze({ pattern, voice, rotation: ((rotation % steps.length) + steps.length) % steps.length })
-    this.bassPreview = { track: this.getTrack(pattern, voice), steps, scope }
+    this.preview.current = { kind: 'rearrange', track: this.getTrack(pattern, voice), steps, scope }
     this.publish({})
   }
 
   clearBassEuclideanPreview(pattern: PatternId, voice: TrackId) {
-    const preview = this.bassPreview?.scope
-    if (preview?.pattern !== pattern || preview.voice !== voice) return
-    this.bassPreview = undefined
-    this.publish({})
+    if (this.preview.current?.kind === 'rearrange') this.cancelPreview(pattern, voice)
   }
 
-  private discardBassPreview(track: Track) {
-    if (this.bassPreview?.track === track) this.bassPreview = undefined
+  applyBassPreview(pattern: PatternId, voice: TrackId) {
+    const candidate = this.preview.current
+    if (candidate?.kind !== 'rearrange' || !this.preview.matches(pattern, voice)) throw new Error('请重新试听候选')
+    return this.commitRearrangement(candidate.track, candidate.steps)
   }
 
-  rearrangeBassEuclidean(pattern: PatternId, voice: TrackId, rotation = 0) {
-    const steps = this.getEuclideanBassLine(pattern, voice, rotation)
-    const track = this.getTrack(pattern, voice)
-    this.discardBassPreview(track)
+  rearrangeBassEuclidean(pattern: PatternId, voice: TrackId, settings: number | BassRearrangement = 0) {
+    const steps = this.getEuclideanBassLine(pattern, voice, settings)
+    return this.commitRearrangement(this.getTrack(pattern, voice), steps)
+  }
+
+  private commitRearrangement(track: Track, steps: (BassStep | null)[]) {
+    this.preview.current = undefined
     const changed = this.replaceBassSteps(track, steps)
     this.publish({}, Boolean(changed))
     return { changed, count: steps.filter(Boolean).length }
@@ -786,8 +1107,11 @@ export class DrumMachine {
     const track = this.getTrack(pattern, voice)
     const previous = this.bassUndo.get(track)
     if (!previous) return false
-    this.discardBassPreview(track)
     track.steps = previous.steps
+    if (previous.expression) track.expression = previous.expression
+    else delete track.expression
+    if (previous.locks) track.locks = previous.locks
+    else delete track.locks
     if (previous.random) track.bassRandom = previous.random
     else delete track.bassRandom
     this.bassUndo.delete(track)
@@ -796,7 +1120,6 @@ export class DrumMachine {
   }
 
   private writeBassLine(track: Track, steps: (BassStep | null)[], random: BassRandom) {
-    this.discardBassPreview(track)
     const changed = this.replaceBassSteps(track, steps)
     track.bassRandom = random
     this.publish({}, true)
@@ -804,54 +1127,91 @@ export class DrumMachine {
   }
 
   private replaceBassSteps(track: Track, steps: (BassStep | null)[]) {
-    const changed = steps.filter((step, index) => {
-      const current = track.steps[index]
-      return step ? current?.kind !== 'bass' || step.note !== current.note
-        || step.accent !== current.accent || step.slide !== current.slide : current !== null
-    }).length
+    const changed = steps.filter((step, index) => track.expression?.[index] || generatedStepChanged(step, track.steps[index])).length
     if (changed) {
       this.rememberBass(track)
       track.steps.splice(0, steps.length, ...steps)
+      clearExpression(track, steps.length)
     }
     return changed
   }
 
   private rememberBass(track: Track) {
-    this.bassUndo.set(track, { steps: [...track.steps], random: track.bassRandom })
+    this.bassUndo.set(track, { steps: [...track.steps], expression: track.expression && { ...track.expression }, locks: track.locks, random: track.bassRandom })
+  }
+
+  previewGenerator(pattern: PatternId, voice: TrackId, settings: unknown, action: 'seeded' | 'new' | 'mutate' = 'seeded') {
+    const track = this.getTrack(pattern, voice)
+    const { length } = this.project.patterns[pattern]
+    const scope = (seed: number, steps: Step[]) => Object.freeze({
+      pattern, voice, seed, original: false, count: steps.filter(Boolean).length,
+      changed: steps.filter((step, i) => generatedStepChanged(step, track.steps[i])).length,
+    })
+    if (track.kind === 'bass') {
+      const result = buildBassLine(track, length, settings ?? this.checkBass(voice).generator, action)
+      this.preview.current = { kind: 'bass', track, ...result, scope: scope(result.generator.seed, result.steps) }
+    } else if (track.kind === 'break') {
+      const { hits, generator } = this.buildBreak(pattern, settings, voice, true)
+      this.preview.current = { kind: 'break', track, generator, steps: hits, scope: scope(generator.seed, hits) }
+    } else throw new Error('请选择 303 或 Break 声部')
+    this.publish({})
+    return this.preview.current.scope
+  }
+
+  getGeneratorSteps(pattern: PatternId, voice: TrackId) {
+    const candidate = this.preview.generator
+    if (candidate?.scope.pattern !== pattern || candidate.scope.voice !== voice) return null
+    return structuredClone(candidate.steps)
+  }
+
+  comparePreview(pattern: PatternId, voice: TrackId, original: boolean) {
+    this.preview.compare(pattern, voice, original)
+    this.publish({})
+  }
+
+  compareGeneratorPreview(pattern: PatternId, voice: TrackId, original: boolean) {
+    if (this.preview.generator) this.comparePreview(pattern, voice, original)
+  }
+
+  cancelPreview(pattern: PatternId, voice: TrackId) {
+    if (!this.preview.matches(pattern, voice)) return
+    this.preview.current = undefined
+    this.publish({})
+  }
+
+  clearGeneratorPreview(pattern: PatternId, voice: TrackId) {
+    if (this.preview.generator) this.cancelPreview(pattern, voice)
+  }
+
+  applyGeneratorPreview(pattern: PatternId, voice: TrackId) {
+    const candidate = this.preview.generator
+    if (!candidate || candidate.scope.pattern !== pattern || candidate.scope.voice !== voice) throw new Error('请重新试听候选')
+    this.preview.current = undefined
+    if (candidate.kind === 'bass') {
+      this.checkBass(voice).generator = candidate.generator
+      this.writeBassLine(candidate.track, candidate.steps, candidate.random)
+    } else {
+      this.checkBreak(voice).generator = candidate.generator
+      candidate.track.steps.splice(0, candidate.steps.length, ...candidate.steps)
+      clearExpression(candidate.track, candidate.steps.length)
+      this.publish({}, true)
+    }
+  }
+
+  private buildBreak(pattern: PatternId, settings: unknown, id: TrackId, varyIfUnchanged: boolean) {
+    const track = this.getTrack(pattern, id)
+    const config = this.checkBreak(id)
+    const { length } = this.project.patterns[pattern]
+    const result = buildBreakLine(track, length, config.generator, settings, varyIfUnchanged)
+    return { ...result, track, config, length }
   }
 
   generateBreak(pattern: PatternId, settings?: unknown, id = this.defaultBreak(), { varyIfUnchanged = false } = {}) {
-    const track = this.getTrack(pattern, id)
-    const config = this.checkBreak(id)
-    let generator = readBreakGenerator(settings ?? config.generator)
-    const { length } = this.project.patterns[pattern]
-    const sameSettings = JSON.stringify(generator) === JSON.stringify(config.generator)
-    const differs = (hits: ReturnType<typeof makeBreakLine>) => hits.some((hit, index) => {
-      const current = track.steps[index]
-      if (hit === null) return current !== null
-      return current?.kind !== 'break' || hit.slice !== current.slice || hit.repeats !== current.repeats
-        || hit.bank !== current.bank || hit.rhythm !== current.rhythm
-        || hit.stretch?.rate !== current.stretch?.rate || hit.stretch?.slots !== current.stretch?.slots || hit.stretch?.pitch !== current.stretch?.pitch
-    })
-
-    let hits = makeBreakLine(length, generator)
-    let changed = differs(hits)
-    const canVary = generator.complexity > 0 || generator.retrigger > 0 || generator.stretch.chance > 0
-      || Object.values(generator.retriggers).some(Boolean) || (generator.phrase > 0 && (generator.fill > 0 || generator.bChance > 0))
-    if (!changed && varyIfUnchanged && sameSettings && canVary) {
-      for (let attempt = 1; attempt <= 64; attempt++) {
-        const candidate = { ...generator, seed: (generator.seed + attempt * 7919) % 1_000_000 }
-        const variation = makeBreakLine(length, candidate)
-        if (!differs(variation)) continue
-        generator = candidate
-        hits = variation
-        changed = true
-        break
-      }
-    }
-    if (changed || !sameSettings) {
+    const { changed, sameSettings, generator, hits, track, config, length } = this.buildBreak(pattern, settings, id, varyIfUnchanged)
+    if (changed || !sameSettings || track.expression) {
       config.generator = generator
       track.steps.splice(0, length, ...hits)
+      clearExpression(track, length)
       this.publish({}, true)
     }
     return { changed, seed: generator.seed, count: hits.filter(Boolean).length }
@@ -860,7 +1220,6 @@ export class DrumMachine {
   setPatternLength(pattern: PatternId, length: PatternLength) {
     this.checkPattern(pattern)
     if (!lengths.includes(length)) throw new Error('不支持此 Pattern 长度')
-    if (this.bassPreview?.scope.pattern === pattern && this.project.patterns[pattern].length !== length) this.bassPreview = undefined
     this.project.patterns[pattern].length = length
     this.publish({}, true)
   }
@@ -868,7 +1227,6 @@ export class DrumMachine {
   copyPattern(from: PatternId, to: PatternId) {
     this.checkPattern(from)
     this.checkPattern(to)
-    if (this.bassPreview?.scope.pattern === to) this.bassPreview = undefined
     this.project.patterns[to] = structuredClone(this.project.patterns[from])
     this.publish({}, true)
   }
@@ -880,16 +1238,14 @@ export class DrumMachine {
     if (track.kind === 'break') track.level = value
     else if (track.kind === 'bass') track.tone[id as BassParameterId] = value
     else track.tones[track.kit][id as ParameterId] = value
-    this.publish({}, true)
+    this.publish({}, 'controls')
   }
 
   setMix(voice: TrackId, mix: Partial<Mix>) {
     const track = this.checkVoice(voice)
-    const { mute = track.mix.mute, solo = track.mix.solo } = mix
-    if (typeof mute !== 'boolean' || typeof solo !== 'boolean') throw new Error('无效的混音状态')
-    track.mix = { mute, solo }
-    this.audio?.mix(this.project)
-    this.publish({}, true)
+    track.mix = readMix({ ...track.mix, ...mix }, voice)
+    this.refreshMix()
+    this.publish({}, 'controls')
   }
 
   async triggerVoice(voice: TrackId, velocity = 0.85) {
@@ -969,12 +1325,18 @@ export class DrumMachine {
     return this.project.tracks[this.trackIndex(voice)]
   }
 
-  private publish(change: Partial<Snapshot>, edited = false) {
+  private publish(change: Partial<Snapshot>, edited: boolean | 'controls' = false, record = Boolean(edited)) {
+    if (edited === true) {
+      if (this.songCursor) this.stop()
+      this.preview.current = undefined
+      if (this.capture.state.status !== 'idle') this.capture.clear('工程已更改，之前的演奏片段已失效。')
+    }
+    if (record) this.history.record(this.project)
     const old = this.snapshot
-    const next = { ...old, ...(edited && { rotationPreview: null }), ...change, revision: old.revision + Number(edited), bassPreview: this.bassPreview?.scope ?? null }
-    if (next.revision === old.revision && next.status === old.status && next.pattern === old.pattern
+    const next = { ...old, ...change, capture: this.capture.state, ...this.preview.snapshot(), revision: old.revision + (edited ? 1 : 0) }
+    if (next.songRow === old.songRow && next.jump === old.jump && next.capture === old.capture && next.revision === old.revision && next.status === old.status && next.pattern === old.pattern
       && next.step === old.step && next.sequenceStep === old.sequenceStep && next.queued === old.queued && next.breakError === old.breakError
-      && next.bassPreview === old.bassPreview && next.rotationPreview === old.rotationPreview) return
+      && next.generatorPreview === old.generatorPreview && next.bassPreview === old.bassPreview && next.rotationPreview === old.rotationPreview) return
     this.snapshot = Object.freeze(next)
     for (const listener of this.listeners) listener()
   }

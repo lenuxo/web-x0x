@@ -89,15 +89,20 @@ function phraseSlots(params: EuclideanParams) {
 }
 
 // Move one hit without changing its ordinal (the identity for accents and timing).
-export function mutatePhrase(params: EuclideanParams): number[] | undefined {
+export function mutatePhrase(params: EuclideanParams, allowed?: (positions: number[]) => boolean): number[] | undefined {
   const slots = phraseSlots({ ...params, fillMacro: 0 })
   const moves: { ordinal: number; to: number }[] = []
   slots.forEach((slot, ordinal) => {
     if (slot - 1 > (slots[ordinal - 1] ?? -1)) moves.push({ ordinal, to: slot - 1 })
     if (slot + 1 < (slots[ordinal + 1] ?? params.steps)) moves.push({ ordinal, to: slot + 1 })
   })
-  if (!moves.length) return undefined
-  const { ordinal, to } = moves[Math.floor(Math.random() * moves.length)]
+  const valid = allowed ? moves.filter(({ ordinal, to }) => {
+    const next = slots.slice()
+    next[ordinal] = to
+    return allowed(next)
+  }) : moves
+  if (!valid.length) return undefined
+  const { ordinal, to } = valid[Math.floor(Math.random() * valid.length)]
   slots[ordinal] = to
   return slots
 }

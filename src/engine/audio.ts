@@ -2,7 +2,7 @@ import { breakBanks } from './arrangement'
 import { breakPulseOffsets } from './bbgen'
 import { makeBassVoice, makeDemoLoop } from './instruments'
 import type { BassStep, BassTone, BreakBank, BreakStep } from './arrangement'
-import type { KitId, PatternId, Project, Tone, TrackConfig, TrackId, VoiceId } from './project'
+import type { KitId, PatternId, Scene, Project, Tone, TrackConfig, TrackId, VoiceId } from './project'
 
 export type Hit = { track: TrackId; kit: KitId; voice: VoiceId; velocity: number; tone: Tone }
 
@@ -17,18 +17,35 @@ type Gate = {
   chokeAt: number
 }
 
-export class DrumAudio {
-  readonly context = new AudioContext({ latencyHint: 'interactive' })
-  private readonly master = this.context.createGain()
-  private readonly tracks = new Map<TrackId, GainNode>()
+type Bus = { input: GainNode; pan: StereoPannerNode; send: GainNode; meter: AnalyserNode }
+
+export class DrumAudio<C extends BaseAudioContext = AudioContext> {
+  readonly context: C
+  readonly output: DynamicsCompressorNode
+  private readonly master: GainNode
+  private readonly meter: AnalyserNode
+  private readonly echo: DelayNode
+  private readonly tracks = new Map<TrackId, Bus>()
+  private readonly samples = new Float32Array(1024)
   private readonly demoLoops = new Map<BreakBank, AudioBuffer>()
   private readonly breakBuffers = new Map<string, AudioBuffer>()
-  private readonly noise = this.context.createBuffer(1, this.context.sampleRate * 2, this.context.sampleRate)
+  private readonly noise: AudioBuffer
   private readonly hits = new Set<Gate>()
   private readonly openHats = new Set<Gate>()
   private readonly closedHats = new Set<Gate>()
 
-  constructor(project: Project) {
+  constructor(project: Project, context: C) {
+    this.context = context
+    this.master = context.createGain()
+    this.meter = context.createAnalyser()
+    this.meter.fftSize = 1024
+    this.noise = context.createBuffer(1, context.sampleRate * 2, context.sampleRate)
+    this.echo = context.createDelay(1)
+    this.echo.delayTime.value = 0.25
+    const feedback = context.createGain()
+    feedback.gain.value = 0.32
+    this.echo.connect(feedback).connect(this.echo)
+    this.echo.connect(this.master)
     const samples = this.noise.getChannelData(0)
     for (let index = 0; index < samples.length; index++) samples[index] = Math.random() * 2 - 1
 
@@ -37,41 +54,56 @@ export class DrumAudio {
     limiter.knee.value = 6
     limiter.ratio.value = 6
     limiter.attack.value = 0.003
-    this.master.connect(limiter).connect(this.context.destination)
+    this.output = limiter
+    this.master.connect(limiter).connect(this.meter).connect(context.destination)
     this.mix(project, true)
   }
 
-  mix(project: Project, initial = false) {
-    const now = this.context.currentTime
-    const hasSolo = project.tracks.some(({ mix }) => mix.solo)
-    const setGain = (param: AudioParam, level: number) => {
-      if (initial) {
-        param.value = level
-        return
-      }
-      param.cancelScheduledValues(now)
-      param.setTargetAtTime(level, now, 0.004)
-      param.setValueAtTime(level, now + 0.022)
+  peak(id?: TrackId) {
+    const meter = id ? this.tracks.get(id)?.meter : this.meter
+    if (!meter) return 0
+    meter.getFloatTimeDomainData(this.samples)
+    let peak = 0
+    for (const value of this.samples) peak = Math.max(peak, Math.abs(value))
+    return peak
+  }
+
+  mix(project: Project, initial = false, at = this.context.currentTime, scene?: Scene) {
+    const mixes = project.tracks.map(t => scene && Object.hasOwn(scene.mixes, t.id) ? scene.mixes[t.id] : t.mix)
+    const hasSolo = mixes.some(m => m.solo)
+    const set = (param: AudioParam, value: number) => {
+      if (initial) { param.value = value; return }
+      param.cancelScheduledValues(at)
+      param.setTargetAtTime(value, at, 0.004)
+      param.setValueAtTime(value, at + 0.022)
     }
-    setGain(this.master.gain, project.master / 100 * 0.77)
+    set(this.master.gain, project.master / 100 * 0.77)
     const nextIds = new Set(project.tracks.map(({ id }) => id))
     for (const [id, bus] of this.tracks) {
       if (nextIds.has(id)) continue
       this.resetTrack(id)
-      bus.disconnect()
+      for (const node of Object.values(bus)) node.disconnect()
       this.tracks.delete(id)
     }
-    for (const { id, mix: { mute, solo } } of project.tracks) {
-      const level = !mute && (!hasSolo || solo) ? 1 : 0
-      const bus = this.tracks.get(id)
-      if (bus) setGain(bus.gain, level)
-      else {
-        const track = this.context.createGain()
-        track.gain.value = level
-        track.connect(this.master)
-        this.tracks.set(id, track)
+    project.tracks.forEach(({ id }, i) => {
+      const mix = mixes[i]
+      let bus = this.tracks.get(id)
+      if (!bus) {
+        const input = this.context.createGain()
+        const pan = this.context.createStereoPanner()
+        const send = this.context.createGain()
+        const meter = this.context.createAnalyser()
+        meter.fftSize = 1024
+        send.gain.value = 0
+        input.connect(pan).connect(meter).connect(this.master)
+        pan.connect(send).connect(this.echo)
+        bus = { input, pan, send, meter }
+        this.tracks.set(id, bus)
       }
-    }
+      set(bus.input.gain, mix.mute || (hasSolo && !mix.solo) ? 0 : (mix.level ?? 100) / 100)
+      set(bus.pan.pan, (mix.pan ?? 0) / 100)
+      set(bus.send.gain, (mix.send ?? 0) / 100)
+    })
   }
 
   trigger({ track, kit, voice, velocity, tone }: Hit, time: number, audition = false, pattern?: PatternId) {
@@ -215,7 +247,7 @@ export class DrumAudio {
   private makeGate(track: TrackId, time: number, audition: boolean, level: number, kit?: KitId, pattern?: PatternId): Gate {
     const gate: Gate = { track, kit, start: time, audition, pattern, gain: this.context.createGain(), sources: [], chokeAt: Infinity }
     gate.gain.gain.value = level
-    gate.gain.connect(audition ? this.master : this.tracks.get(track)!)
+    gate.gain.connect(audition ? this.master : this.tracks.get(track)!.input)
     this.hits.add(gate)
     return gate
   }

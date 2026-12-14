@@ -22,6 +22,7 @@ export default function EnginePage() {
         </label>
         <div className="aux-transport" role="group" aria-label="播放控制">
           <button className="button" data-demo="play"><Play aria-hidden="true" />播放</button>
+          <button className="button" data-demo="song" disabled><Play aria-hidden="true" />播放编曲</button>
           <button className="button" data-demo="stop"><Square aria-hidden="true" />停止</button>
           <button className="button" data-demo="edit"><Drum aria-hidden="true" />切换底鼓第 1 步</button>
           <button className="button" data-demo="next"><ArrowRightLeft aria-hidden="true" />切换 Pattern</button>

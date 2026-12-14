@@ -6,8 +6,10 @@ import AppRoutes from './AppRoutes'
 import { openSession } from './session'
 import { createEuclideanDemo } from './euclideanDemo'
 
-const personal = openSession()
-const demo = openSession('web-x0x-euclidean-demo-v1', createEuclideanDemo)
+const [personal, demo] = await Promise.all([
+  openSession(),
+  openSession('web-x0x-euclidean-demo-v1', createEuclideanDemo),
+])
 function disposeSession() {
   for (const { session, unsubscribe } of [personal, demo]) {
     void session.engine.dispose()

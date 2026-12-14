@@ -1,5 +1,6 @@
-export function InspectorRange({ label, accessibleLabel, min, max, step = 1, value, display, onChange }: {
+export function InspectorRange({ label, disabled, accessibleLabel, min, max, step = 1, value, display, onChange }: {
   label: string
+  disabled?: boolean
   accessibleLabel?: string
   min: number
   max: number
@@ -11,7 +12,7 @@ export function InspectorRange({ label, accessibleLabel, min, max, step = 1, val
   return <label className="parameter">
     <span>{label}</span><span className="parameter-value" aria-hidden="true">{display}</span>
     <input type="range" aria-label={accessibleLabel ?? label} aria-valuetext={display} min={min} max={max}
-      step={step} value={value} disabled={min === max} onChange={(event) => onChange(event.currentTarget.valueAsNumber)} />
+      step={step} value={value} disabled={disabled || min === max} onChange={(event) => onChange(event.currentTarget.valueAsNumber)} />
   </label>
 }
 

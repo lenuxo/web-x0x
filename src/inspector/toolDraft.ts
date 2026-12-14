@@ -10,17 +10,17 @@ export function discardTrackDrafts(store: ToolDraftStore, track: string) {
   }
 }
 
-export function useToolNumber(field: string, initial: number) {
+export function useToolValue<T>(field: string, initial: T) {
   const context = useContext(ToolDraftContext)
   const [value, setValue] = useState(() => {
     const draft = context?.store.get(context.key)?.[field]
-    return draft === undefined ? initial : Number(draft)
+    return draft === undefined ? initial : JSON.parse(draft) as T
   })
-  return [value, (next: number) => {
+  return [value, (next: T) => {
     setValue(next)
     if (context) {
       const { store, key } = context
-      store.set(key, { ...store.get(key), [field]: String(next) })
+      store.set(key, { ...store.get(key), [field]: JSON.stringify(next) })
     }
   }] as const
 }

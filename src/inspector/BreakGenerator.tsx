@@ -4,6 +4,7 @@ import { breakPhraseLengths, breakRhythms } from '../engine'
 import type { BreakGenerator as Options, DrumMachine, PatternId, TrackConfig } from '../engine'
 
 import { InspectorFeedback } from './controls'
+import GeneratorAudition from './GeneratorAudition'
 import EditorCard from './EditorCard'
 import { useToolForm } from './toolDraft'
 
@@ -17,7 +18,9 @@ function NumberInput({ name, label, value, min = 0, max = 100 }: { name: string;
   )
 }
 
-export default function BreakGenerator({ engine, track, pattern, requestExpand }: {
+export default function BreakGenerator({ previewCard, active, engine, track, pattern, requestExpand }: {
+  previewCard: React.ReactNode
+  active: boolean
   engine: DrumMachine
   track: Extract<TrackConfig, { kind: 'break' }>
   pattern: PatternId
@@ -25,6 +28,8 @@ export default function BreakGenerator({ engine, track, pattern, requestExpand }
 }) {
   const [result, setResult] = useState({ message: '', error: false })
   const { form, saveDraft } = useToolForm()
+  const preview = engine.getSnapshot().generatorPreview
+  const auditioning = preview?.pattern === pattern && preview.voice === track.id
   const seedInput = useRef<HTMLInputElement>(null)
   const config = track.generator
   const stretchFields = [
@@ -33,7 +38,12 @@ export default function BreakGenerator({ engine, track, pattern, requestExpand }
   ] as const
 
   return (
-    <form ref={form} onInput={(event) => saveDraft(event.currentTarget)} className="editor-cards" noValidate onSubmit={(event) => {
+    <form ref={form} onInput={(event) => {
+      if (!(event.target instanceof HTMLElement && event.target.hasAttribute('name'))) return
+      engine.clearGeneratorPreview(pattern, track.id)
+      setResult({ message: '', error: false })
+      saveDraft(event.currentTarget)
+    }} className="editor-cards" noValidate onSubmit={async (event) => {
       event.preventDefault()
       const form = new FormData(event.currentTarget)
       const value = (key: string) => {
@@ -51,26 +61,25 @@ export default function BreakGenerator({ engine, track, pattern, requestExpand }
           retriggers: Object.fromEntries(breakRhythms.map((mode) => [mode, value(`rhythm-${mode}`)])) as Options['retriggers'],
           stretch: Object.fromEntries(stretchFields.map(([name]) => [name, value(name)])) as Options['stretch'],
         }
+        if ((event.nativeEvent as SubmitEvent).submitter?.getAttribute('value') === 'preview') {
+          const preview = engine.previewGenerator(pattern, track.id, settings)
+          if (seedInput.current) seedInput.current.value = String(preview.seed)
+          saveDraft(event.currentTarget)
+          setResult({ message: '', error: false })
+          await engine.play()
+          return
+        }
         const { changed, seed, count } = engine.generateBreak(pattern, settings, track.id, { varyIfUnchanged: true })
         if (seedInput.current) seedInput.current.value = String(seed)
         saveDraft(event.currentTarget)
         const message = changed ? `已写入 ${count} 个切片步进（种子 ${seed}）` : `切片序列无变化（种子 ${seed}）`
         setResult({ message, error: false })
       } catch (error) {
+        engine.clearGeneratorPreview(pattern, track.id)
         setResult({ message: error instanceof Error ? error.message : '生成失败', error: true })
       }
     }}>
-      <EditorCard title="生成切片" actions={<>
-        <button className="button confirm" type="submit"><WandSparkles aria-hidden="true" />生成并替换切片序列</button>
-        <InspectorFeedback {...result} />
-      </>}>
-        <label className="inspector-field">种子
-          <input ref={seedInput} name="seed" type="number" min="0" max="999999" defaultValue={config.seed} required />
-        </label>
-        {requestExpand && <button className="button mode card-inline-action" type="button" onClick={requestExpand}>
-          <Maximize2 aria-hidden="true" />展开参数
-        </button>}
-      </EditorCard>
+      {previewCard}
       <EditorCard title="切片重排">
         <div className="editor-fields">
           <NumberInput name="complexity" label="重排 %" value={config.complexity} />
@@ -121,6 +130,22 @@ export default function BreakGenerator({ engine, track, pattern, requestExpand }
       <EditorCard title="淡入与淡出" size="compact">
         <label className="inspector-field">淡入（ms）<input type="number" name="attack" min={0} max={250} defaultValue={config.attack} required /></label>
         <label className="inspector-field">淡出（ms）<input type="number" name="decay" min={0} max={250} defaultValue={config.decay} required /></label>
+      </EditorCard>
+      <EditorCard title="生成切片" dock="actions" actions={<>
+        {!auditioning && <div className="inspector-actions">
+          <button className="button" type="submit" value="preview">试听切片</button>
+          <button className="button confirm" type="submit"><WandSparkles aria-hidden="true" />生成并替换切片序列</button>
+        </div>}
+        <GeneratorAudition engine={engine} pattern={pattern} voice={track.id} active={active}
+          applied={count => setResult({ message: `已写入 ${count} 个落点`, error: false })} />
+        <InspectorFeedback {...result} />
+      </>}>
+        <label className="inspector-field">种子
+          <input ref={seedInput} name="seed" type="number" min="0" max="999999" defaultValue={config.seed} required />
+        </label>
+        {requestExpand && <button className="button mode card-inline-action" type="button" onClick={requestExpand}>
+          <Maximize2 aria-hidden="true" />展开参数
+        </button>}
       </EditorCard>
     </form>
   )

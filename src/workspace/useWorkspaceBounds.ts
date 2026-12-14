@@ -1,6 +1,6 @@
 import { useLayoutEffect, useRef, useState } from 'react'
 
-export function useWorkspaceBounds() {
+export function useWorkspaceBounds(performing: boolean) {
   const ref = useRef<HTMLDivElement>(null)
   const [singlePane, setSinglePane] = useState(() => innerWidth < 960 || innerHeight < 540)
 
@@ -11,7 +11,7 @@ export function useWorkspaceBounds() {
     observer.observe(element)
     measure()
     return () => observer.disconnect()
-  }, [])
+  }, [performing])
 
   return { ref, singlePane }
 }

@@ -1,3 +1,4 @@
+import SequencePreview from './SequencePreview'
 import { FileAudio, ListMusic, SlidersHorizontal, WandSparkles } from 'lucide-react'
 import type { ReactNode } from 'react'
 import type { DrumMachine, Pattern, PatternId, TrackConfig } from '../engine'
@@ -38,6 +39,7 @@ type Tool = {
   label: string
   group: ToolGroup
   scope: 'pattern' | 'track'
+  regions?: readonly ['preview', 'parameters', 'actions']
   write: 'live' | 'command' | 'preview'
   supports?: (context: ToolContext) => boolean
   render: (context: ToolContext) => ReactNode
@@ -45,16 +47,17 @@ type Tool = {
 
 export const editorTools: readonly Tool[] = [
   { id: 'arrangement', label: '步进编排', group: 'arrangement', scope: 'pattern', write: 'live', render: (context) => <ArrangementPanel {...context} /> },
-  { id: 'interlock', label: '轨道配合', group: 'arrangement', scope: 'pattern', write: 'preview',
+  { id: 'interlock', label: '轨道配合', group: 'arrangement', scope: 'pattern', write: 'preview', regions: ['preview', 'parameters', 'actions'],
     supports: ({ track, sequence }) => track.kind === 'drum' && sequence.mode === 'euclidean',
     render: context => <TrackInterlock {...context} /> },
-  { id: 'tb3po', label: 'TB-3PO', group: 'generator', scope: 'pattern', write: 'command', supports: ({ track }) => track.kind === 'bass',
-    render: ({ engine, track, pattern }) => track.kind === 'bass' && <BassGenerator engine={engine} track={track} pattern={pattern} /> },
-  { id: 'bass-euclidean', label: '欧几里得重排', group: 'generator', scope: 'pattern', write: 'preview', supports: ({ track }) => track.kind === 'bass',
-    render: ({ engine, track, pattern, sequence, visible }) => <BassEuclidean active={visible} engine={engine} pattern={pattern} voice={track.id} sequence={sequence} /> },
-  { id: 'bbgen', label: 'BB Gen', group: 'generator', scope: 'pattern', write: 'command', supports: ({ track }) => track.kind === 'break',
-    render: ({ engine, track, pattern, requestExpand }) => track.kind === 'break' &&
-      <BreakGenerator engine={engine} track={track} pattern={pattern} requestExpand={requestExpand} /> },
+  { id: 'tb3po', label: 'TB-3PO', group: 'generator', scope: 'pattern', write: 'preview', regions: ['preview', 'parameters', 'actions'], supports: ({ track }) => track.kind === 'bass',
+    render: context => context.track.kind === 'bass' && <BassGenerator active={context.visible} {...context}
+      track={context.track} previewCard={<SequencePreview context={context} />} /> },
+  { id: 'bass-euclidean', label: '欧几里得重排', group: 'generator', scope: 'pattern', write: 'preview', regions: ['preview', 'parameters', 'actions'], supports: ({ track }) => track.kind === 'bass',
+    render: context => <BassEuclidean context={context} /> },
+  { id: 'bbgen', label: 'BB Gen', group: 'generator', scope: 'pattern', write: 'preview', regions: ['preview', 'parameters', 'actions'], supports: ({ track }) => track.kind === 'break',
+    render: context => context.track.kind === 'break' && <BreakGenerator active={context.visible} {...context}
+      track={context.track} previewCard={<SequencePreview context={context} />} /> },
   { id: 'sound', label: '器乐音色', group: 'sound', scope: 'track', write: 'live', render: (context) => <SoundPanel {...context} /> },
   { id: 'sample', label: 'Break 素材', group: 'sample', scope: 'track', write: 'live', supports: ({ track }) => track.kind === 'break',
     render: ({ engine, track }) => track.kind === 'break' && <BreakSamplePanel engine={engine} track={track} /> },

@@ -26,6 +26,15 @@ type TrackEditorProps = ToolContext & {
   onManage: (action: 'change' | 'remove') => void
 }
 
+function railStep(panel: HTMLElement) {
+  const fixed = Array.from(panel.querySelectorAll<HTMLElement>('[data-dock]'))
+    .reduce((sum, card) => sum + card.offsetWidth, 0)
+  const width = panel.clientWidth - fixed - 18
+  const card = panel.querySelector<HTMLElement>('.editor-card:not([data-dock])')
+  const stride = (card?.offsetWidth ?? 252) + 6
+  return Math.max(1, Math.floor(width / stride)) * stride
+}
+
 export default function TrackEditor({
   label, tracks, selection, drafts, stepRequest, view, onClose, onExpand, onCollapse, onTrackChange, onAudition,
   onToolChange, onManage, ...context
@@ -48,6 +57,17 @@ export default function TrackEditor({
   const Icon = trackIcons[track.kind]
   const scope = tool.scope === 'pattern' ? `Pattern ${pattern}` : '所有 Pattern 共用'
   const key = JSON.stringify([track.id, tool.scope === 'pattern' ? pattern : null, tool.id])
+
+  const { generatorPreview, bassPreview, rotationPreview } = engine.getSnapshot()
+  const preview = generatorPreview ?? bassPreview ?? rotationPreview
+  const hearing = preview?.pattern === pattern && preview.voice === track.id
+  useLayoutEffect(() => {
+    if (view !== 'editor' || !hearing || !page.current) return
+    page.current.scrollTop = 0
+    if (page.current.clientHeight >= window.innerHeight) {
+      page.current.querySelector('[data-dock="preview"]')?.scrollIntoView({ block: 'start' })
+    }
+  }, [view, hearing])
 
   const measureRail = useCallback(() => {
     const panel = page.current
@@ -152,15 +172,15 @@ export default function TrackEditor({
       </div>}
       {(railEdges.left || railEdges.right) && view === 'split' && <div className="editor-rail-nav" role="group" aria-label="滚动编辑器模块">
         <button type="button" className="button mode" aria-label="向左查看模块" disabled={!railEdges.left}
-          onClick={() => page.current?.scrollBy({ left: -page.current.clientWidth * 0.8 })}><ChevronLeft aria-hidden="true" /></button>
+          onClick={() => page.current?.scrollBy({ left: -railStep(page.current) })}><ChevronLeft aria-hidden="true" /></button>
         <button type="button" className="button mode" aria-label="向右查看模块" disabled={!railEdges.right}
-          onClick={() => page.current?.scrollBy({ left: page.current.clientWidth * 0.8 })}><ChevronRight aria-hidden="true" /></button>
+          onClick={() => page.current?.scrollBy({ left: railStep(page.current) })}><ChevronRight aria-hidden="true" /></button>
       </div>}
     </div>
     {groups.map(({ id: groupId }) => {
       const active = group.id === groupId
       return <div key={groupId} className="inspector-page" ref={active ? page : undefined} id={`${id}-${groupId}-panel`}
-        role="tabpanel" tabIndex={active ? 0 : -1} hidden={!active} aria-labelledby={`${id}-${groupId}-tab`} data-write={active ? tool.write : undefined}
+        role="tabpanel" tabIndex={active ? 0 : -1} hidden={!active} aria-labelledby={`${id}-${groupId}-tab`} data-regions={active ? tool.regions?.join(' ') : undefined} data-write={active ? tool.write : undefined}
         onScroll={(event) => {
           if (event.target !== event.currentTarget || view !== 'split') return
           railPositions.current.set(key, event.currentTarget.scrollLeft)

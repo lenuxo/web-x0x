@@ -1,4 +1,4 @@
-import { DrumMachine } from './engine'
+import { DrumMachine, validateImport } from './engine'
 
 export function mountEngineDemo(root: HTMLElement) {
   const engine = new DrumMachine()
@@ -11,8 +11,9 @@ export function mountEngineDemo(root: HTMLElement) {
   let importRequest = 0
 
   function render() {
-    const { pattern, queued, step, status } = engine.getSnapshot()
-    position.textContent = [`Pattern ${pattern}`, step === null ? '已停止' : `第 ${step + 1} 步`,
+    const { pattern, queued, step, status, songRow } = engine.getSnapshot()
+    find<HTMLButtonElement>('next').disabled = songRow !== null
+    position.textContent = [songRow !== null && `第 ${songRow + 1} 段`, `Pattern ${pattern}`, step === null ? '已停止' : `第 ${step + 1} 步`,
       queued && `待切换 ${queued}`, status === 'interrupted' && '音频中断'].filter(Boolean).join(' · ')
   }
 
@@ -24,6 +25,7 @@ export function mountEngineDemo(root: HTMLElement) {
   render()
 
   find('play').addEventListener('click', () => void engine.play().catch(report), options)
+  find('song').addEventListener('click', () => void engine.playSong().catch(report), options)
   find('stop').addEventListener('click', () => engine.stop(), options)
   for (const voice of ['kick', 'bassA', 'bassB', 'break'] as const) {
     find(voice === 'kick' ? 'preview' : voice).addEventListener('click', () => {
@@ -47,9 +49,10 @@ export function mountEngineDemo(root: HTMLElement) {
     if (!file) return
     const request = ++importRequest
     try {
-      const contents = await file.text()
+      const candidate = await validateImport(JSON.parse(await file.text()))
       if (events.signal.aborted || request !== importRequest) return
-      engine.loadProject(JSON.parse(contents))
+      engine.loadProject(candidate)
+      find<HTMLButtonElement>('song').disabled = !engine.exportProject().song?.sections.length
       feedback.textContent = '工程已载入'
     } catch (error) {
       if (request === importRequest) report(error)

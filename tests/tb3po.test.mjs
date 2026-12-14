@@ -112,3 +112,103 @@ test('rearrangement retains connected slides and random state; preview is transi
   assert.throws(() => engine.rearrangeBassEuclidean('A', 'kick'))
   assert.throws(() => engine.rearrangeBassEuclidean('A', 'bassA', 0.5))
 })
+
+test('protected bass groups keep slide destinations, accents and cyclic phrases through preview, write and undo', () => {
+  const engine = new DrumMachine()
+  engine.clearTrackSteps('A', 'bassA')
+  for (const [slot, note, slide] of [[15, 36, true], [0, 42, true], [1, 48, false], [5, 40, false], [7, 50, true], [8, 55, false]]) {
+    engine.setStep('A', 'bassA', slot, { kind: 'bass', note, slide, accent: note === 48 })
+  }
+  const before = engine.exportProject()
+  const settings = { mode: 'groups', rotation: 0, shift: 0 }
+  const grouped = engine.getEuclideanBassLine('A', 'bassA', settings)
+  assert.equal(grouped[15].note, 36)
+  const links = grouped.flatMap((hit, i) => hit?.slide ? [[hit.note, grouped[(i + 1) % 16].note]] : [])
+  assert.deepEqual(links, [[42, 48], [50, 55], [36, 42]])
+  assert.equal(grouped[1].accent, true)
+  settings.shift = 5
+  const preview = engine.getEuclideanBassLine('A', 'bassA', settings)
+  assert.deepEqual(preview, [...grouped.slice(-5), ...grouped.slice(0, -5)])
+  engine.setBassEuclideanPreview('A', 'bassA', settings)
+  assert.deepEqual(engine.exportProject(), before)
+  engine.rearrangeBassEuclidean('A', 'bassA', settings)
+  assert.deepEqual(sequence(engine).steps.slice(0, 16), preview)
+  assert.equal(engine.getSnapshot().bassPreview, null)
+  engine.undoBass('A', 'bassA')
+  assert.deepEqual(engine.exportProject(), before)
+})
+
+test('kick matching counts independent attacks over the joint cycle and a full sliding loop can shift intact', () => {
+  const engine = new DrumMachine()
+  engine.clearTrackSteps('A', 'bassA')
+  const settings = { mode: 'original', rotation: 0, shift: 0 }
+  engine.setTrackSequenceMode('A', 'kick', 'euclidean')
+  engine.setEuclidean('A', 'kick', { steps: 12, pulses: 3 })
+  for (const [slot, slide] of [[3, true], [4, false], [8, false]]) {
+    engine.setStep('A', 'bassA', slot, { kind: 'bass', note: 36 + slot, accent: false, slide })
+  }
+  const align = engine.compareBassKick('A', 'bassA', 'kick', settings, 'align')
+  assert.equal(align.period, 48)
+  assert.equal(align.current, 3)
+  assert.equal(align.base[4], false)
+  assert.equal(engine.compareBassKick('A', 'bassA', 'kick', settings, 'avoid').best, 0)
+  for (let i = 0; i < 16; i++) {
+    engine.setStep('A', 'bassA', i, { kind: 'bass', note: 36 + i, accent: false, slide: true })
+  }
+  const full = { mode: 'groups', rotation: 0, shift: 1 }
+  const line = engine.getEuclideanBassLine('A', 'bassA', full)
+  assert.equal(line[0].note, 51)
+  assert.ok(line.every(hit => hit.slide))
+  assert.equal(engine.compareBassKick('A', 'bassA', 'kick', full, 'align').base.some(Boolean), false)
+})
+
+test('rhythm mutation moves an entire wraparound slide group into an adjacent rest, solely in the preview', () => {
+  const engine = new DrumMachine()
+  engine.clearTrackSteps('A', 'bassA')
+  for (const [slot, note, slide] of [[15, 38, true], [0, 40, true], [1, 43, false]]) {
+    engine.setStep('A', 'bassA', slot, { kind: 'bass', note, slide, accent: note === 40, ...(note === 40 && { accentOverride: true }) })
+  }
+  const before = engine.exportProject()
+  const draft = { mode: 'original', rotation: 0, shift: 0, accents: { count: 0, rotation: 0 } }
+  let head = 15
+  for (let i = 0; i < 32; i++) {
+    draft.mutation = engine.mutateBassRhythm('A', 'bassA', draft)
+    const line = engine.getEuclideanBassLine('A', 'bassA', draft)
+    const moved = line.findIndex(n => n?.note === 38)
+    assert.ok([(head + 1) % 16, (head + 15) % 16].includes(moved))
+    assert.deepEqual([0, 1, 2].map(j => line[(moved + j) % 16].note), [38, 40, 43])
+    assert.deepEqual([0, 1, 2].map(j => line[(moved + j) % 16].slide), [true, true, false])
+    assert.equal(line[(moved + 1) % 16].accent, true)
+    head = moved
+  }
+  const candidate = engine.getEuclideanBassLine('A', 'bassA', draft)
+  engine.setBassEuclideanPreview('A', 'bassA', draft)
+  assert.deepEqual(engine.exportProject(), before)
+  engine.rearrangeBassEuclidean('A', 'bassA', draft)
+  assert.deepEqual(sequence(new DrumMachine(engine.exportProject())).steps.slice(0, 16), candidate)
+  engine.undoBass('A', 'bassA')
+  assert.deepEqual(engine.exportProject(), before)
+})
+
+test('nested accents rotate across independent attacks, with persistent strong and weak overrides', () => {
+  const engine = new DrumMachine()
+  engine.clearTrackSteps('A', 'bassA')
+  for (const slot of [0, 1, 4, 8, 12]) {
+    engine.setStep('A', 'bassA', slot, { kind: 'bass', note: 36 + slot, accent: false, slide: slot === 0 })
+  }
+  const draft = { mode: 'original', rotation: 0, shift: 0, accents: { count: 2, rotation: 0 } }
+  const accents = () => engine.getEuclideanBassLine('A', 'bassA', draft).flatMap((note, i) => note?.accent ? [i] : [])
+  assert.deepEqual(accents(), [0, 8])
+  draft.accents.rotation = 1
+  assert.deepEqual(accents(), [4, 12])
+  draft.overrides = { 1: true, 4: false }
+  assert.deepEqual(accents(), [1, 12])
+  engine.rearrangeBassEuclidean('A', 'bassA', draft)
+  delete draft.overrides
+  assert.deepEqual(accents(), [1, 12])
+  draft.overrides = { 1: null, 4: null }
+  assert.deepEqual(accents(), [4, 12])
+  for (let i = 0; i < 16; i++) engine.setStep('A', 'bassA', i, { kind: 'bass', note: 36, accent: true, slide: true })
+  assert.deepEqual(accents(), [])
+  assert.equal(engine.mutateBassRhythm('A', 'bassA', draft), undefined)
+})

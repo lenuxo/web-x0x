@@ -4,7 +4,7 @@ export const bassVoices = [
 ] as const
 export const breakVoice = { id: 'break', label: 'Break', short: 'BRK', name: 'Break', kind: 'break' } as const
 export type BassId = typeof bassVoices[number]['id']
-export type BassStep = { kind: 'bass'; note: number; accent: boolean; slide: boolean }
+export type BassStep = { kind: 'bass'; note: number; accent: boolean; slide: boolean; accentOverride?: boolean }
 export type BreakBank = 'A' | 'B'
 export const breakBanks = ['A', 'B'] as const
 export const breakRhythms = ['2', 'push', 'drag', '3', '4', '8', '16', '32'] as const
